@@ -604,14 +604,10 @@ __device__ inline float ComputeGeomConsistencyCost(
     const float depth,
     const int image_idx,
     const float max_cost) {
-  // Extract projection matrices for source image.
+  // Extract projection matrix for source image.
   float P[12];
   for (int i = 0; i < 12; ++i) {
     P[i] = tex2D<float>(poses_texture, i + 19, image_idx);
-  }
-  float inv_P[12];
-  for (int i = 0; i < 12; ++i) {
-    inv_P[i] = tex2D<float>(poses_texture, i + 31, image_idx);
   }
 
   // Project point in reference image to world.
@@ -636,6 +632,11 @@ __device__ inline float ComputeGeomConsistencyCost(
   // Projection outside of source image.
   if (src_depth == 0.0f) {
     return max_cost;
+  }
+
+  float inv_P[12];
+  for (int i = 0; i < 12; ++i) {
+    inv_P[i] = tex2D<float>(poses_texture, i + 31, image_idx);
   }
 
   // Project point in source image to world.
@@ -1304,6 +1305,7 @@ __global__ void SweepFromTopToBottom(
 constexpr int kCooperativeBlockWidth = 8;
 constexpr int kCooperativeSampleBatchSize = 16;
 constexpr int kCooperativeNumCosts = 5;
+constexpr int kCooperativeMaxCachedSources = 32;
 
 struct CooperativeHypothesis {
   float depth;
@@ -1314,12 +1316,21 @@ template <bool kGeomConsistencyTerm>
 struct CooperativeSweepData {
   CooperativeHypothesis hypotheses[kCooperativeBlockWidth]
                                   [kCooperativeNumCosts];
-  int sources[kCooperativeSampleBatchSize][kCooperativeBlockWidth];
+  int unique_sources[kCooperativeSampleBatchSize][kCooperativeBlockWidth];
+  int slot_to_unique[kCooperativeSampleBatchSize][kCooperativeBlockWidth];
+  int num_unique[kCooperativeBlockWidth];
   float photo_costs[kCooperativeSampleBatchSize][kCooperativeNumCosts]
                    [kCooperativeBlockWidth];
+  // hyp 0 & 3 share current.depth (0), hyp 1 has previous.depth (1),
+  // hyp 2 & 4 share random.depth (2).
   float geom_costs[kGeomConsistencyTerm ? kCooperativeSampleBatchSize : 1]
-                  [kCooperativeNumCosts][kCooperativeBlockWidth];
+                  [3][kCooperativeBlockWidth];
+  float sampling_probs[kCooperativeBlockWidth][kCooperativeMaxCachedSources + 1];
+  float cur_costs[kCooperativeMaxCachedSources][kCooperativeBlockWidth];
+  uint8_t unsampled_sources[kCooperativeMaxCachedSources][kCooperativeBlockWidth];
+  int num_unsampled[kCooperativeBlockWidth];
   int winner[kCooperativeBlockWidth];
+  int num_consistent[kCooperativeBlockWidth];
 };
 
 template <bool kGeomConsistencyTerm>
@@ -1329,6 +1340,8 @@ __device__ inline void SampleCooperativeSources(
     const int sample_count,
     curandState* rand_state,
     CooperativeSweepData<kGeomConsistencyTerm>& data) {
+  const int lane = threadIdx.x;
+  int u_count = 0;
   for (int sample = 0; sample < sample_count; ++sample) {
     const float rand_prob = curand_uniform(rand_state) - FLT_EPSILON;
     int source = -1;
@@ -1338,8 +1351,24 @@ __device__ inline void SampleCooperativeSources(
         break;
       }
     }
-    data.sources[sample][threadIdx.x] = source;
+    if (source < 0) {
+      data.slot_to_unique[sample][lane] = -1;
+      continue;
+    }
+    int u_idx = -1;
+    for (int u = 0; u < u_count; ++u) {
+      if (data.unique_sources[u][lane] == source) {
+        u_idx = u;
+        break;
+      }
+    }
+    if (u_idx < 0) {
+      u_idx = u_count++;
+      data.unique_sources[u_idx][lane] = source;
+    }
+    data.slot_to_unique[sample][lane] = u_idx;
   }
+  data.num_unique[lane] = u_count;
 }
 
 template <bool kGeomConsistencyTerm, typename CostComputer>
@@ -1349,34 +1378,43 @@ __device__ inline void EvaluateCooperativeSample(
     const cudaTextureObject_t poses_texture,
     const cudaTextureObject_t src_depth_maps_texture,
     const float geom_consistency_max_cost,
+    const bool use_fast_sources,
     CostComputer& pcc_computer,
     CooperativeSweepData<kGeomConsistencyTerm>& data) {
-  const int slot = threadIdx.y;
   const int lane = threadIdx.x;
-  const int source = data.sources[slot][lane];
-  if (source < 0) return;
-  // Only the first slot for a source evaluates its costs.
-  for (int prev_slot = 0; prev_slot < slot; ++prev_slot) {
-    if (data.sources[prev_slot][lane] == source) return;
+  const int num_unique = data.num_unique[lane];
+  for (int task = threadIdx.y; task < num_unique * 4;
+       task += kCooperativeSampleBatchSize) {
+    const int u = task >> 2;
+    const int hyp = (task & 3) + 1;
+    const int source = data.unique_sources[u][lane];
+    pcc_computer.src_image_idx = source;
+    pcc_computer.depth = data.hypotheses[lane][hyp].depth;
+    pcc_computer.normal = data.hypotheses[lane][hyp].normal;
+    data.photo_costs[u][hyp][lane] = pcc_computer.Compute();
   }
-  pcc_computer.src_image_idx = source;
-  for (int i = 0; i < kCooperativeNumCosts; ++i) {
-    const auto& hypothesis = data.hypotheses[lane][i];
-    pcc_computer.depth = hypothesis.depth;
-    pcc_computer.normal = hypothesis.normal;
-    data.photo_costs[slot][i][lane] =
-        i == 0 ? cost_map.Get(pcc_computer.row, pcc_computer.col, source)
-               : pcc_computer.Compute();
-    if constexpr (kGeomConsistencyTerm) {
-      data.geom_costs[slot][i][lane] =
-          ComputeGeomConsistencyCost(ref_camera,
-                                     poses_texture,
-                                     src_depth_maps_texture,
-                                     pcc_computer.row,
-                                     pcc_computer.col,
-                                     hypothesis.depth,
-                                     source,
-                                     geom_consistency_max_cost);
+  for (int u = threadIdx.y; u < num_unique; u += kCooperativeSampleBatchSize) {
+    const int source = data.unique_sources[u][lane];
+    data.photo_costs[u][0][lane] =
+        use_fast_sources
+            ? data.cur_costs[source][lane]
+            : cost_map.Get(pcc_computer.row, pcc_computer.col, source);
+  }
+  if constexpr (kGeomConsistencyTerm) {
+    for (int task = threadIdx.y; task < num_unique * 3;
+         task += kCooperativeSampleBatchSize) {
+      const int u = task / 3;
+      const int d = task - u * 3;
+      const int source = data.unique_sources[u][lane];
+      data.geom_costs[u][d][lane] = ComputeGeomConsistencyCost(
+          ref_camera,
+          poses_texture,
+          src_depth_maps_texture,
+          pcc_computer.row,
+          pcc_computer.col,
+          data.hypotheses[lane][d].depth,
+          source,
+          geom_consistency_max_cost);
     }
   }
 }
@@ -1386,7 +1424,9 @@ template <int kWindowSize,
           bool kGeomConsistencyTerm = false,
           bool kFilterPhotoConsistency = false,
           bool kFilterGeomConsistency = false>
-__global__ void SweepFromTopToBottomCooperative(
+__global__ void __launch_bounds__(
+    kCooperativeBlockWidth * kCooperativeSampleBatchSize, 4)
+SweepFromTopToBottomCooperative(
     const RefCamera ref_camera,
     GpuMatView<float> global_workspace,
     GpuMatView<curandState> rand_state_map,
@@ -1407,20 +1447,26 @@ __global__ void SweepFromTopToBottomCooperative(
   const int col = blockDim.x * blockIdx.x + lane;
   const bool valid = col < cost_map.GetWidth();
   const bool owner = threadIdx.y == 0;
+  const int num_sources = cost_map.GetDepth();
+  const bool use_fast_sources = num_sources <= kCooperativeMaxCachedSources;
   constexpr float kUniformProb = 0.5f;
   LikelihoodComputer likelihood_computer(options.ncc_sigma,
                                          options.min_triangulation_angle,
                                          options.incident_angle_sigma);
   float* forward_message = nullptr;
-  float* sampling_probs = nullptr;
+  float* sampling_probs_global = nullptr;
+  float forward_message_reg[2] = {kUniformProb, kUniformProb};
+
   if (valid) {
-    forward_message =
-        &global_workspace.GetPtr()[col * global_workspace.GetHeight()];
-    sampling_probs =
-        &global_workspace.GetPtr()[global_workspace.GetWidth() *
-                                       global_workspace.GetHeight() +
-                                   col * global_workspace.GetHeight()];
-    for (int source = threadIdx.y; source < cost_map.GetDepth();
+    if (!use_fast_sources) {
+      forward_message =
+          &global_workspace.GetPtr()[col * global_workspace.GetHeight()];
+      sampling_probs_global =
+          &global_workspace.GetPtr()[global_workspace.GetWidth() *
+                                         global_workspace.GetHeight() +
+                                     col * global_workspace.GetHeight()];
+    }
+    for (int source = threadIdx.y; source < num_sources;
          source += blockDim.y) {
       float beta = kUniformProb;
       for (int row = cost_map.GetHeight() - 1; row >= 0; --row) {
@@ -1428,7 +1474,9 @@ __global__ void SweepFromTopToBottomCooperative(
             cost_map.Get(row, col, source), beta);
         sel_prob_map.Set(row, col, source, beta);
       }
-      forward_message[source] = kUniformProb;
+      if (!use_fast_sources) {
+        forward_message[source] = kUniformProb;
+      }
     }
   }
 
@@ -1445,6 +1493,10 @@ __global__ void SweepFromTopToBottomCooperative(
   __shared__ float reference[CostComputer::LocalRefImageType::kDataSize];
   pcc_computer.local_ref_image.data = reference;
   __shared__ CooperativeSweepData<kGeomConsistencyTerm> data;
+
+  float* const sampling_probs =
+      use_fast_sources ? &data.sampling_probs[lane][0] : sampling_probs_global;
+
   CooperativeHypothesis previous;
   curandState rand_state;
   if (owner && valid) {
@@ -1454,7 +1506,6 @@ __global__ void SweepFromTopToBottomCooperative(
   }
 
   for (int row = 0; row < cost_map.GetHeight(); ++row) {
-    // Tail columns still load their part of the tile and reach every barrier.
     __syncthreads();
     if (owner) pcc_computer.local_ref_image.Read(row);
     __syncthreads();
@@ -1489,19 +1540,28 @@ __global__ void SweepFromTopToBottomCooperative(
     }
     __syncthreads();
 
+    float cached_alpha[2];
+    float cached_prob[2];
     if (valid) {
       const auto& current = data.hypotheses[lane][0];
       float point[3];
       ComputePointAtDepth(ref_camera, row, col, current.depth, point);
-      for (int source = threadIdx.y; source < cost_map.GetDepth();
-           source += blockDim.y) {
+      int reg_idx = 0;
+      for (int source = threadIdx.y; source < num_sources;
+           source += blockDim.y, ++reg_idx) {
         const float cost = cost_map.Get(row, col, source);
-        const float alpha = likelihood_computer.ComputeForwardMessage(
-            cost, forward_message[source]);
+        const float fm = use_fast_sources ? forward_message_reg[reg_idx]
+                                          : forward_message[source];
+        const float alpha = likelihood_computer.ComputeForwardMessage(cost, fm);
         const float beta = sel_prob_map.Get(row, col, source);
         const float prev_prob = prev_sel_prob_map.Get(row, col, source);
         const float sel_prob = likelihood_computer.ComputeSelProb(
             alpha, beta, prev_prob, options.prev_sel_prob_weight);
+        if (use_fast_sources) {
+          data.cur_costs[source][lane] = cost;
+          cached_alpha[reg_idx] = alpha;
+          cached_prob[reg_idx] = sel_prob;
+        }
         float cos_triangulation_angle;
         float cos_incident_angle;
         ComputeViewingAngles(poses_texture,
@@ -1529,69 +1589,124 @@ __global__ void SweepFromTopToBottomCooperative(
       }
     }
     __syncthreads();
-    if (owner && valid) TransformPDFToCDF(sampling_probs, cost_map.GetDepth());
+    if (owner && valid) TransformPDFToCDF(sampling_probs, num_sources);
 
     float costs[kCooperativeNumCosts] = {0};
+    constexpr int kGeomDepthIdx[kCooperativeNumCosts] = {0, 1, 2, 0, 2};
     for (int sample = 0; sample < options.num_samples;) {
       const int sample_count =
           min(kCooperativeSampleBatchSize, options.num_samples - sample);
       if (owner && valid) {
         SampleCooperativeSources(sampling_probs,
-                                 cost_map.GetDepth(),
+                                 num_sources,
                                  sample_count,
                                  &rand_state,
                                  data);
       }
       __syncthreads();
-      if (valid && threadIdx.y < sample_count) {
+      if (valid) {
         EvaluateCooperativeSample(ref_camera,
                                   cost_map,
                                   poses_texture,
                                   src_depth_maps_texture,
                                   options.geom_consistency_max_cost,
+                                  use_fast_sources,
                                   pcc_computer,
                                   data);
       }
       __syncthreads();
       if (owner && valid) {
-        // Separate photo and geometric additions preserve scalar sample order.
         for (int slot = 0; slot < sample_count; ++slot) {
-          const int source = data.sources[slot][lane];
-          if (source < 0) continue;
-          int cost_slot = slot;
-          for (int prev_slot = 0; prev_slot < slot; ++prev_slot) {
-            if (data.sources[prev_slot][lane] == source) {
-              cost_slot = prev_slot;
-              break;
-            }
-          }
+          const int u = data.slot_to_unique[slot][lane];
+          if (u < 0) continue;
           for (int i = 0; i < kCooperativeNumCosts; ++i) {
-            costs[i] += data.photo_costs[cost_slot][i][lane];
+            costs[i] += data.photo_costs[u][i][lane];
             if constexpr (kGeomConsistencyTerm) {
               costs[i] += options.geom_consistency_regularizer *
-                          data.geom_costs[cost_slot][i][lane];
+                          data.geom_costs[u][kGeomDepthIdx[i]][lane];
             }
           }
         }
       }
       sample += sample_count;
     }
+
     if (owner && valid) {
-      data.winner[lane] = FindMinCost<kCooperativeNumCosts>(costs);
-      const auto& best = data.hypotheses[lane][data.winner[lane]];
+      const int w = FindMinCost<kCooperativeNumCosts>(costs);
+      data.winner[lane] = w;
+      const auto& best = data.hypotheses[lane][w];
       depth_map.Set(row, col, best.depth);
       normal_map.SetSlice(row, col, best.normal);
+      if (use_fast_sources && w != 0) {
+        uint32_t sampled_mask = 0;
+        const int u_cnt = data.num_unique[lane];
+        for (int u = 0; u < u_cnt; ++u) {
+          const int s = data.unique_sources[u][lane];
+          sampled_mask |= (1u << s);
+          data.cur_costs[s][lane] = data.photo_costs[u][w][lane];
+        }
+        int nu = 0;
+        for (int s = 0; s < num_sources; ++s) {
+          if (!(sampled_mask & (1u << s))) {
+            data.unsampled_sources[nu++][lane] = static_cast<uint8_t>(s);
+          }
+        }
+        data.num_unsampled[lane] = nu;
+      }
     }
     __syncthreads();
 
-    if (valid) {
-      const auto& best = data.hypotheses[lane][data.winner[lane]];
+    if (use_fast_sources) {
+      if (valid && data.winner[lane] != 0) {
+        const int w = data.winner[lane];
+        const auto& best = data.hypotheses[lane][w];
+        pcc_computer.depth = best.depth;
+        pcc_computer.normal = best.normal;
+        const int nu = data.num_unsampled[lane];
+        for (int idx = threadIdx.y; idx < nu; idx += blockDim.y) {
+          const int s = data.unsampled_sources[idx][lane];
+          pcc_computer.src_image_idx = s;
+          const float c = pcc_computer.Compute();
+          data.cur_costs[s][lane] = c;
+          cost_map.Set(row, col, s, c);
+        }
+        const int u_cnt = data.num_unique[lane];
+        for (int u = threadIdx.y; u < u_cnt; u += blockDim.y) {
+          const int s = data.unique_sources[u][lane];
+          cost_map.Set(row, col, s, data.photo_costs[u][w][lane]);
+        }
+      }
+      __syncthreads();
+      if (valid) {
+        const int w = data.winner[lane];
+        int reg_idx = 0;
+        for (int source = threadIdx.y; source < num_sources;
+             source += blockDim.y, ++reg_idx) {
+          if (w == 0) {
+            forward_message_reg[reg_idx] = cached_alpha[reg_idx];
+            sel_prob_map.Set(row, col, source, cached_prob[reg_idx]);
+          } else {
+            const float cost = data.cur_costs[source][lane];
+            const float alpha = likelihood_computer.ComputeForwardMessage(
+                cost, forward_message_reg[reg_idx]);
+            const float beta = sel_prob_map.Get(row, col, source);
+            const float prev_prob = prev_sel_prob_map.Get(row, col, source);
+            const float prob = likelihood_computer.ComputeSelProb(
+                alpha, beta, prev_prob, options.prev_sel_prob_weight);
+            forward_message_reg[reg_idx] = alpha;
+            sel_prob_map.Set(row, col, source, prob);
+          }
+        }
+      }
+    } else if (valid) {
+      const int w = data.winner[lane];
+      const auto& best = data.hypotheses[lane][w];
       pcc_computer.depth = best.depth;
       pcc_computer.normal = best.normal;
-      for (int source = threadIdx.y; source < cost_map.GetDepth();
+      for (int source = threadIdx.y; source < num_sources;
            source += blockDim.y) {
         float cost;
-        if (data.winner[lane] == 0) {
+        if (w == 0) {
           cost = cost_map.Get(row, col, source);
         } else {
           pcc_computer.src_image_idx = source;
@@ -1610,17 +1725,24 @@ __global__ void SweepFromTopToBottomCooperative(
     }
     __syncthreads();
 
-    if (owner && valid) {
-      const auto& best = data.hypotheses[lane][data.winner[lane]];
-      if constexpr (kFilterPhotoConsistency || kFilterGeomConsistency) {
-        int num_consistent = 0;
+    if constexpr (kFilterPhotoConsistency || kFilterGeomConsistency) {
+      if (owner && valid) {
+        data.num_consistent[lane] = 0;
+      }
+      __syncthreads();
+      if (valid) {
+        const int w = data.winner[lane];
+        const auto& best = data.hypotheses[lane][w];
         float point[3];
         ComputePointAtDepth(ref_camera, row, col, best.depth, point);
         const float min_ncc_prob =
             likelihood_computer.ComputeNCCProb(1.0f - options.filter_min_ncc);
         const float cos_min_triangulation_angle =
             cos(options.filter_min_triangulation_angle);
-        for (int source = 0; source < cost_map.GetDepth(); ++source) {
+        int local_consistent = 0;
+        const int u_cnt = data.num_unique[lane];
+        for (int source = threadIdx.y; source < num_sources;
+             source += blockDim.y) {
           float cos_triangulation_angle;
           float cos_incident_angle;
           ComputeViewingAngles(poses_texture,
@@ -1633,33 +1755,66 @@ __global__ void SweepFromTopToBottomCooperative(
               cos_incident_angle <= 0.0f) {
             continue;
           }
-          if ((!kFilterPhotoConsistency ||
-               sel_prob_map.Get(row, col, source) >= min_ncc_prob) &&
-              (!kFilterGeomConsistency ||
-               ComputeGeomConsistencyCost(ref_camera,
-                                          poses_texture,
-                                          src_depth_maps_texture,
-                                          row,
-                                          col,
-                                          best.depth,
-                                          source,
-                                          options.geom_consistency_max_cost) <=
-                   options.filter_geom_consistency_max_cost)) {
+          bool pass = true;
+          if constexpr (kFilterPhotoConsistency) {
+            if (sel_prob_map.Get(row, col, source) < min_ncc_prob) {
+              pass = false;
+            }
+          }
+          if constexpr (kFilterGeomConsistency) {
+            if (pass) {
+              float g_cost = -1.0f;
+              if constexpr (kGeomConsistencyTerm) {
+                for (int u = 0; u < u_cnt; ++u) {
+                  if (data.unique_sources[u][lane] == source) {
+                    g_cost = data.geom_costs[u][kGeomDepthIdx[w]][lane];
+                    break;
+                  }
+                }
+              }
+              if (g_cost < 0.0f) {
+                g_cost = ComputeGeomConsistencyCost(
+                    ref_camera,
+                    poses_texture,
+                    src_depth_maps_texture,
+                    row,
+                    col,
+                    best.depth,
+                    source,
+                    options.geom_consistency_max_cost);
+              }
+              if (g_cost > options.filter_geom_consistency_max_cost) {
+                pass = false;
+              }
+            }
+          }
+          if (pass) {
             consistency_mask.Set(row, col, source, 1);
-            ++num_consistent;
+            ++local_consistent;
           }
         }
-        if (num_consistent < options.filter_min_num_consistent) {
+        if (local_consistent > 0) {
+          atomicAdd(&data.num_consistent[lane], local_consistent);
+        }
+      }
+      __syncthreads();
+      if (valid &&
+          data.num_consistent[lane] < options.filter_min_num_consistent) {
+        if (owner) {
           depth_map.Set(row, col, 0.0f);
           for (int axis = 0; axis < 3; ++axis) {
             normal_map.Set(row, col, axis, 0.0f);
           }
-          for (int source = 0; source < cost_map.GetDepth(); ++source) {
-            consistency_mask.Set(row, col, source, 0);
-          }
+        }
+        for (int source = threadIdx.y; source < num_sources;
+             source += blockDim.y) {
+          consistency_mask.Set(row, col, source, 0);
         }
       }
-      previous = best;
+    }
+
+    if (owner && valid) {
+      previous = data.hypotheses[lane][data.winner[lane]];
     }
   }
   if (owner && valid) rand_state_map.Set(0, col, rand_state);
@@ -1819,7 +1974,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 #ifdef COLMAP_HIP_ENABLED
   constexpr bool kCooperative = false;
 #else
-  constexpr bool kCooperative = kWindowSize == 11 && kWindowStep == 1;
+  constexpr bool kCooperative = kWindowSize == 11 && kWindowStep <= 2;
 #endif
 
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
