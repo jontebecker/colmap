@@ -149,6 +149,11 @@ CachedWorkspace::CachedWorkspace(const Options& options)
              [](const int) { return std::make_shared<CachedImage>(); }) {}
 
 const Bitmap& CachedWorkspace::GetBitmap(const int image_idx) {
+  return *ShareBitmap(image_idx);
+}
+
+std::shared_ptr<const Bitmap> CachedWorkspace::ShareBitmap(
+    const int image_idx) {
   std::shared_ptr<CachedImage> cached_image;
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
@@ -162,17 +167,22 @@ const Bitmap& CachedWorkspace::GetBitmap(const int image_idx) {
       cached_image->bitmap->Rescale(model_.images.at(image_idx).GetWidth(),
                                     model_.images.at(image_idx).GetHeight());
     }
-    cached_image->num_bytes += cached_image->bitmap->NumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+    cached_image->num_bytes += cached_image->bitmap->NumBytes();
     // Handle the case where another thread has already evicted the image.
     if (cache_.Exists(image_idx)) {
       cache_.UpdateNumBytes(image_idx);
     }
   }
-  return *cached_image->bitmap;
+  return {cached_image, cached_image->bitmap.get()};
 }
 
 const DepthMap& CachedWorkspace::GetDepthMap(const int image_idx) {
+  return *ShareDepthMap(image_idx);
+}
+
+std::shared_ptr<const DepthMap> CachedWorkspace::ShareDepthMap(
+    const int image_idx) {
   std::shared_ptr<CachedImage> cached_image;
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
@@ -187,17 +197,22 @@ const DepthMap& CachedWorkspace::GetDepthMap(const int image_idx) {
           model_.images.at(image_idx).GetWidth(),
           model_.images.at(image_idx).GetHeight());
     }
-    cached_image->num_bytes += cached_image->depth_map->GetNumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+    cached_image->num_bytes += cached_image->depth_map->GetNumBytes();
     // Handle the case where another thread has already evicted the image.
     if (cache_.Exists(image_idx)) {
       cache_.UpdateNumBytes(image_idx);
     }
   }
-  return *cached_image->depth_map;
+  return {cached_image, cached_image->depth_map.get()};
 }
 
 const NormalMap& CachedWorkspace::GetNormalMap(const int image_idx) {
+  return *ShareNormalMap(image_idx);
+}
+
+std::shared_ptr<const NormalMap> CachedWorkspace::ShareNormalMap(
+    const int image_idx) {
   std::shared_ptr<CachedImage> cached_image;
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
@@ -212,14 +227,14 @@ const NormalMap& CachedWorkspace::GetNormalMap(const int image_idx) {
           model_.images.at(image_idx).GetWidth(),
           model_.images.at(image_idx).GetHeight());
     }
-    cached_image->num_bytes += cached_image->normal_map->GetNumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
+    cached_image->num_bytes += cached_image->normal_map->GetNumBytes();
     // Handle the case where another thread has already evicted the image.
     if (cache_.Exists(image_idx)) {
       cache_.UpdateNumBytes(image_idx);
     }
   }
-  return *cached_image->normal_map;
+  return {cached_image, cached_image->normal_map.get()};
 }
 
 void ImportPMVSWorkspace(const Workspace& workspace,

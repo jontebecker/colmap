@@ -109,6 +109,20 @@ TEST_P(ParameterizedWorkspaceTests, Load) {
   workspace->Load({image_name_});
 }
 
+TEST_F(ParameterizedWorkspaceTests, SharedDataOutlivesCache) {
+  CachedWorkspace workspace(GetOptions());
+  const std::shared_ptr<const Bitmap> bitmap = workspace.ShareBitmap(0);
+  const std::shared_ptr<const DepthMap> depth_map = workspace.ShareDepthMap(0);
+  const std::shared_ptr<const NormalMap> normal_map =
+      workspace.ShareNormalMap(0);
+  workspace.ClearCache();
+  // All three share the ownership of one cached image, the cache none.
+  EXPECT_EQ(depth_map.use_count(), 3);
+  EXPECT_EQ(bitmap->Width(), 10);
+  EXPECT_EQ(depth_map->Get(0, 0), 1.0f);
+  EXPECT_EQ(normal_map->Get(0, 0, 2), 1.0f);
+}
+
 INSTANTIATE_TEST_SUITE_P(WorkspaceTests,
                          ParameterizedWorkspaceTests,
                          ::testing::Values(

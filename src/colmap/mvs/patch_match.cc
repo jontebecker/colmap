@@ -470,17 +470,18 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
       }
     }
 
-    // Read images in parallel using the shared I/O thread pool.
+    // Read images in parallel using the shared I/O thread pool. Problems of
+    // other GPU workers use the same cache and can evict an image at any time.
     std::vector<std::shared_future<void>> futures;
     futures.reserve(valid_image_idxs.size());
     for (const auto image_idx : valid_image_idxs) {
       futures.push_back(io_thread_pool_->AddTask([&, image_idx]() {
-        images.at(image_idx).SetBitmap(workspace_->GetBitmap(image_idx));
+        images.at(image_idx).SetBitmap(*workspace_->ShareBitmap(image_idx));
         if (options.geom_consistency) {
-          depth_maps.at(image_idx) = workspace_->GetDepthMap(image_idx);
+          depth_maps.at(image_idx) = *workspace_->ShareDepthMap(image_idx);
           // Only the reference normal map is used to initialize PatchMatch.
           if (image_idx == problem.ref_image_idx) {
-            normal_maps.at(image_idx) = workspace_->GetNormalMap(image_idx);
+            normal_maps.at(image_idx) = *workspace_->ShareNormalMap(image_idx);
           }
         }
       }));

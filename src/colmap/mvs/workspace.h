@@ -88,6 +88,13 @@ class CachedWorkspace : public Workspace {
   const DepthMap& GetDepthMap(int image_idx) override;
   const NormalMap& GetNormalMap(int image_idx) override;
 
+  // Same as above, but the data stays valid as long as the pointer. The
+  // references above become invalid when a call for another image, possibly
+  // from another thread, evicts the image from the cache.
+  std::shared_ptr<const Bitmap> ShareBitmap(int image_idx);
+  std::shared_ptr<const DepthMap> ShareDepthMap(int image_idx);
+  std::shared_ptr<const NormalMap> ShareNormalMap(int image_idx);
+
  private:
   class CachedImage {
    public:
