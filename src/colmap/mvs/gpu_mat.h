@@ -312,14 +312,15 @@ void GpuMat<T>::Write(const std::filesystem::path& path) {
 template <typename T>
 void GpuMat<T>::Write(const std::filesystem::path& path, const size_t slice) {
   std::vector<T> dest(width_ * height_);
-  CUDA_SAFE_CALL(
-      cudaMemcpy2D((void*)dest.data(),
-                   width_ * sizeof(T),
-                   (void*)(array_ptr_ + slice * height_ * pitch_ / sizeof(T)),
-                   pitch_,
-                   width_ * sizeof(T),
-                   height_,
-                   cudaMemcpyDeviceToHost));
+  CUDA_SAFE_CALL(cudaMemcpy2D(
+      (void*)dest.data(),
+      width_ * sizeof(T),
+      reinterpret_cast<void*>(reinterpret_cast<char*>(array_ptr_) +
+                              slice * height_ * pitch_),
+      pitch_,
+      width_ * sizeof(T),
+      height_,
+      cudaMemcpyDeviceToHost));
 
   std::fstream text_file(path, std::ios::out);
   THROW_CHECK(text_file.is_open()) << "Could not open " << path;
@@ -424,13 +425,15 @@ void GpuMat<T>::FillWithRandomNumbers(const T min_value,
 template <typename T>
 void GpuMat<T>::Transpose(GpuMat<T>* output) {
   for (size_t slice = 0; slice < depth_; ++slice) {
-    CudaTranspose(array_ptr_ + slice * pitch_ / sizeof(T) * GetHeight(),
-                  output->GetPtr() +
-                      slice * output->pitch_ / sizeof(T) * output->GetHeight(),
-                  width_,
-                  height_,
-                  pitch_,
-                  output->pitch_);
+    CudaTranspose(
+        reinterpret_cast<T*>(reinterpret_cast<char*>(array_ptr_) +
+                             slice * pitch_ * GetHeight()),
+        reinterpret_cast<T*>(reinterpret_cast<char*>(output->GetPtr()) +
+                             slice * output->pitch_ * output->GetHeight()),
+        width_,
+        height_,
+        pitch_,
+        output->pitch_);
   }
   CUDA_SYNC_AND_CHECK();
 }
@@ -438,13 +441,15 @@ void GpuMat<T>::Transpose(GpuMat<T>* output) {
 template <typename T>
 void GpuMat<T>::FlipHorizontal(GpuMat<T>* output) {
   for (size_t slice = 0; slice < depth_; ++slice) {
-    CudaFlipHorizontal(array_ptr_ + slice * pitch_ / sizeof(T) * GetHeight(),
-                       output->GetPtr() + slice * output->pitch_ / sizeof(T) *
-                                              output->GetHeight(),
-                       width_,
-                       height_,
-                       pitch_,
-                       output->pitch_);
+    CudaFlipHorizontal(
+        reinterpret_cast<T*>(reinterpret_cast<char*>(array_ptr_) +
+                             slice * pitch_ * GetHeight()),
+        reinterpret_cast<T*>(reinterpret_cast<char*>(output->GetPtr()) +
+                             slice * output->pitch_ * output->GetHeight()),
+        width_,
+        height_,
+        pitch_,
+        output->pitch_);
   }
   CUDA_SYNC_AND_CHECK();
 }

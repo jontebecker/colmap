@@ -175,5 +175,76 @@ TEST(GpuMat, Rotate) {
   }
 }
 
+struct NonPowerOfTwoElement {
+  uint32_t words[6];
+  bool operator==(const NonPowerOfTwoElement& other) const {
+    for (int i = 0; i < 6; ++i) {
+      if (words[i] != other.words[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+TEST(GpuMat, MultiSliceNonPowerOfTwoElementSize) {
+  // sizeof(NonPowerOfTwoElement) == 24, which does not divide the 512-byte
+  // pitch alignment (pitch = 1024, 1024 % 24 != 0). Exercises byte-offset
+  // slice arithmetic.
+  constexpr size_t kWidth = 32;
+  constexpr size_t kHeight = 32;
+  constexpr size_t kDepth = 3;
+  std::vector<NonPowerOfTwoElement> host_in(kWidth * kHeight * kDepth);
+  for (size_t i = 0; i < host_in.size(); ++i) {
+    for (int w = 0; w < 6; ++w) {
+      host_in[i].words[w] = static_cast<uint32_t>(i * 17 + w);
+    }
+  }
+
+  GpuMat<NonPowerOfTwoElement> src(kWidth, kHeight, kDepth);
+  src.CopyToDevice(host_in.data(), kWidth * sizeof(NonPowerOfTwoElement));
+
+  GpuMat<NonPowerOfTwoElement> transposed(kHeight, kWidth, kDepth);
+  src.Transpose(&transposed);
+  std::vector<NonPowerOfTwoElement> host_t(host_in.size());
+  transposed.CopyToHost(host_t.data(), kHeight * sizeof(NonPowerOfTwoElement));
+  for (size_t d = 0; d < kDepth; ++d) {
+    for (size_t r = 0; r < kHeight; ++r) {
+      for (size_t c = 0; c < kWidth; ++c) {
+        EXPECT_TRUE(host_in[d * kWidth * kHeight + r * kWidth + c] ==
+                    host_t[d * kWidth * kHeight + c * kHeight + r]);
+      }
+    }
+  }
+
+  GpuMat<NonPowerOfTwoElement> flipped(kWidth, kHeight, kDepth);
+  src.FlipHorizontal(&flipped);
+  std::vector<NonPowerOfTwoElement> host_f(host_in.size());
+  flipped.CopyToHost(host_f.data(), kWidth * sizeof(NonPowerOfTwoElement));
+  for (size_t d = 0; d < kDepth; ++d) {
+    for (size_t r = 0; r < kHeight; ++r) {
+      for (size_t c = 0; c < kWidth; ++c) {
+        EXPECT_TRUE(
+            host_in[d * kWidth * kHeight + r * kWidth + c] ==
+            host_f[d * kWidth * kHeight + r * kWidth + (kWidth - 1 - c)]);
+      }
+    }
+  }
+
+  GpuMat<NonPowerOfTwoElement> rotated(kHeight, kWidth, kDepth);
+  src.Rotate(&rotated);
+  std::vector<NonPowerOfTwoElement> host_r(host_in.size());
+  rotated.CopyToHost(host_r.data(), kHeight * sizeof(NonPowerOfTwoElement));
+  for (size_t d = 0; d < kDepth; ++d) {
+    for (size_t r = 0; r < kHeight; ++r) {
+      for (size_t c = 0; c < kWidth; ++c) {
+        EXPECT_TRUE(
+            host_in[d * kWidth * kHeight + r * kWidth + c] ==
+            host_r[d * kWidth * kHeight + (kWidth - 1 - c) * kHeight + r]);
+      }
+    }
+  }
+}
+
 }  // namespace mvs
 }  // namespace colmap

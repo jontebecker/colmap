@@ -76,6 +76,11 @@ if(CUDA_ENABLED)
             colmap_util
             CUDA::cudart
     )
+    # Match --default-stream per-thread (set in CMAKE_CUDA_FLAGS for .cu files)
+    # across all C/C++ translation units that call CUDA runtime APIs.
+    target_compile_definitions(colmap_util_cuda PUBLIC
+        $<$<COMPILE_LANGUAGE:C,CXX>:CUDA_API_PER_THREAD_DEFAULT_STREAM=1>
+    )
 endif()
 
 if(TESTS_ENABLED)
@@ -265,6 +270,9 @@ if(HIP_ENABLED)
         PUBLIC_LINK_LIBS
             colmap_util
             hip::host
+    )
+    target_compile_definitions(colmap_util_cuda PUBLIC
+        HIP_API_PER_THREAD_DEFAULT_STREAM=1
     )
 endif()
 

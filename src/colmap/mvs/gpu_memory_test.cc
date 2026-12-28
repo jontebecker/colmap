@@ -3,9 +3,11 @@
 #include "colmap/mvs/gpu_memory.h"
 
 #include "colmap/mvs/gpu_mat.h"
+#include "colmap/util/cuda.h"
 
 #include <chrono>
 #include <future>
+#include <limits>
 #include <memory>
 
 #include <gtest/gtest.h>
@@ -32,27 +34,39 @@ bool HasUnusedMemory() {
 }
 
 TEST(GpuMemoryPool, FreesImmediatelyByDefault) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   GpuMemoryPool& pool = GpuMemoryPool::Get();
   pool.Free(pool.Allocate(1 << 20));
   EXPECT_FALSE(HasUnusedMemory());
   EXPECT_EQ(pool.Allocate(0), nullptr);
 }
 
-TEST(GpuMemoryPool, ReusesBlocksOfSimilarSize) {
+TEST(GpuMemoryPool, ReusesBlocksOfSameSizeOnly) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   GpuMemoryPool& pool = GpuMemoryPool::Get();
   pool.SetKeep(true);
   void* ptr = pool.Allocate(1 << 20);
   pool.Free(ptr);
   void* small_ptr = pool.Allocate(1 << 10);
   EXPECT_NE(small_ptr, ptr);
-  EXPECT_EQ(pool.Allocate((1 << 20) - 1), ptr);
+  void* slightly_smaller_ptr = pool.Allocate((1 << 20) - 1);
+  EXPECT_NE(slightly_smaller_ptr, ptr);
+  EXPECT_EQ(pool.Allocate(1 << 20), ptr);
   pool.Free(small_ptr);
+  pool.Free(slightly_smaller_ptr);
   pool.Free(ptr);
   pool.SetKeep(false);
   EXPECT_FALSE(HasUnusedMemory());
 }
 
 TEST(GpuMemoryPool, ReusesBlockForRotatedMat) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   GpuMemoryPool::Get().SetKeep(true);
   const float* ptr = nullptr;
   {
@@ -66,21 +80,32 @@ TEST(GpuMemoryPool, ReusesBlockForRotatedMat) {
   GpuMemoryPool::Get().SetKeep(false);
 }
 
-TEST(GpuMemoryPool, ReturnsUnusedBlocksIfOutOfMemory) {
+TEST(GpuMemoryPool, ReturnsUnusedBlocksIfOutOfMemoryAndClearsStickyError) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   GpuMemoryPool& pool = GpuMemoryPool::Get();
   pool.SetKeep(true);
   pool.Free(pool.Allocate(1 << 20));
   int num_calls = 0;
   EXPECT_EQ(pool.TryAllocate([&num_calls]() {
-    return ++num_calls == 1 ? cudaErrorMemoryAllocation : cudaSuccess;
+    if (++num_calls == 1) {
+      void* impossible = nullptr;
+      return cudaMalloc(&impossible, std::numeric_limits<size_t>::max() / 2);
+    }
+    return cudaSuccess;
   }),
             cudaSuccess);
   EXPECT_EQ(num_calls, 2);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
   EXPECT_FALSE(HasUnusedMemory());
   pool.SetKeep(false);
 }
 
 TEST(GpuMemoryReservation, WaitsUntilMemoryIsReleased) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   const size_t num_bytes = GetNumFreeBytes() / 100 * 60;
   auto reservation = std::make_unique<GpuMemoryReservation>(0, num_bytes);
   std::future<void> other = std::async(std::launch::async, [num_bytes]() {
@@ -94,14 +119,54 @@ TEST(GpuMemoryReservation, WaitsUntilMemoryIsReleased) {
 }
 
 TEST(GpuMemoryReservation, SharesDeviceIfMemoryFits) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   const size_t num_bytes = GetNumFreeBytes() / 100 * 30;
-  const GpuMemoryReservation reservation(0, num_bytes);
-  std::async(std::launch::async, [num_bytes]() {
+  auto reservation = std::make_unique<GpuMemoryReservation>(0, num_bytes);
+  std::future<void> other = std::async(std::launch::async, [num_bytes]() {
     const GpuMemoryReservation other_reservation(0, num_bytes);
-  }).get();
+  });
+  const auto status = other.wait_for(std::chrono::seconds(10));
+  reservation.reset();
+  EXPECT_EQ(status, std::future_status::ready);
+  other.get();
+}
+
+TEST(GpuMemoryReservation, LargeWaiterIsNotStarvedBySmallArrival) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
+  const size_t free_bytes = GetNumFreeBytes();
+  const size_t holder_bytes = free_bytes / 100 * 50;
+  const size_t large_bytes = free_bytes / 100 * 50;
+  const size_t small_bytes = free_bytes / 100 * 20;
+
+  auto holder = std::make_unique<GpuMemoryReservation>(0, holder_bytes);
+  std::future<void> large = std::async(std::launch::async, [large_bytes]() {
+    const GpuMemoryReservation res(0, large_bytes);
+  });
+  // Let the large waiter enqueue before the small request arrives.
+  EXPECT_EQ(large.wait_for(std::chrono::milliseconds(200)),
+            std::future_status::timeout);
+  std::future<void> small = std::async(std::launch::async, [small_bytes]() {
+    const GpuMemoryReservation res(0, small_bytes);
+  });
+  EXPECT_EQ(small.wait_for(std::chrono::milliseconds(200)),
+            std::future_status::timeout);
+  holder.reset();
+  EXPECT_EQ(large.wait_for(std::chrono::seconds(30)),
+            std::future_status::ready);
+  EXPECT_EQ(small.wait_for(std::chrono::seconds(30)),
+            std::future_status::ready);
+  large.get();
+  small.get();
 }
 
 TEST(GpuMemoryReservation, KeepsMemoryOnlyIfItFits) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
   GpuMemoryPool& pool = GpuMemoryPool::Get();
   {
     const GpuMemoryReservation reservation(0, 1 << 20);

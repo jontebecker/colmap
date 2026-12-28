@@ -3,7 +3,9 @@
 // The kernels are compiled with one default stream per host thread. Without
 // this, the timer and the synchronization below would use the default stream
 // that all threads share, and wait for the work of all of them.
+#ifndef CUDA_API_PER_THREAD_DEFAULT_STREAM
 #define CUDA_API_PER_THREAD_DEFAULT_STREAM 1
+#endif
 
 #include "colmap/util/cudacc.h"
 

@@ -17,6 +17,10 @@
 // runtime/error types don't trip over rocrand's missing include.
 #include <cstdio>
 
+#ifndef HIP_API_PER_THREAD_DEFAULT_STREAM
+#define HIP_API_PER_THREAD_DEFAULT_STREAM 1
+#endif
+
 #include <hip/hip_runtime.h>
 // colmap/mvs/gpu_mat.h names curandState in host-visible declarations, so this
 // cannot be narrowed to device translation units; every target that includes
@@ -27,6 +31,7 @@
 using cudaError_t = hipError_t;
 using cudaStream_t = hipStream_t;
 #define cudaSuccess hipSuccess
+#define cudaErrorMemoryAllocation hipErrorMemoryAllocation
 #define cudaErrorNoDevice hipErrorNoDevice
 #define cudaErrorInsufficientDriver hipErrorInsufficientDriver
 #define cudaGetErrorString hipGetErrorString
@@ -55,6 +60,7 @@ using cudaDeviceProp = hipDeviceProp_t;
 #define cudaMallocPitch hipMallocPitch
 #define cudaMallocArray hipMallocArray
 #define cudaMalloc3DArray hipMalloc3DArray
+#define cudaMemGetInfo hipMemGetInfo
 #define cudaFree hipFree
 #define cudaFreeArray hipFreeArray
 #define cudaMemcpy hipMemcpy
@@ -120,6 +126,10 @@ using curandState = hiprandState;
 #define curand_normal hiprand_normal
 
 #elif defined(COLMAP_CUDA_ENABLED) || defined(__CUDACC__)
+
+#ifndef CUDA_API_PER_THREAD_DEFAULT_STREAM
+#define CUDA_API_PER_THREAD_DEFAULT_STREAM 1
+#endif
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>

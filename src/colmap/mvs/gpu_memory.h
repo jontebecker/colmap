@@ -40,6 +40,9 @@ class GpuMemoryPool {
   cudaError_t TryAllocate(const AllocFunc& alloc) {
     cudaError_t error = alloc();
     if (error == cudaErrorMemoryAllocation && !unused_.empty()) {
+      // Clear the thread-local sticky error before retrying so a later
+      // CUDA_CHECK() does not report the recovered allocation failure.
+      (void)cudaGetLastError();
       Clear();
       error = alloc();
     }
@@ -50,11 +53,17 @@ class GpuMemoryPool {
   struct Block {
     void* ptr;
     size_t num_bytes;
+    int gpu_index;
+  };
+
+  struct UsedBlock {
+    size_t num_bytes;
+    int gpu_index;
   };
 
   bool keep_ = false;
   std::vector<Block> unused_;
-  std::unordered_map<void*, size_t> used_;
+  std::unordered_map<void*, UsedBlock> used_;
 };
 
 // Share of the device memory for one problem, held while it is processed.
