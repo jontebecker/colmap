@@ -175,6 +175,37 @@ TEST(GpuMat, Rotate) {
   }
 }
 
+// Like hiprandState, which cannot be declared in shared memory.
+struct ElementWithConstructor {
+  __host__ __device__ ElementWithConstructor() : index(7), value(7.0f) {}
+  int index;
+  float value;
+};
+
+TEST(GpuMat, RotateElementWithConstructor) {
+  constexpr size_t kWidth = 70;
+  constexpr size_t kHeight = 45;
+  std::vector<ElementWithConstructor> host(kWidth * kHeight);
+  for (size_t i = 0; i < host.size(); ++i) {
+    host[i].index = static_cast<int>(i);
+    host[i].value = 0.5f * i;
+  }
+  GpuMat<ElementWithConstructor> array(kWidth, kHeight);
+  array.CopyToDevice(host.data(), kWidth * sizeof(ElementWithConstructor));
+  GpuMat<ElementWithConstructor> rotated(kHeight, kWidth);
+  array.Rotate(&rotated);
+  std::vector<ElementWithConstructor> rotated_host(kWidth * kHeight);
+  rotated.CopyToHost(rotated_host.data(),
+                     kHeight * sizeof(ElementWithConstructor));
+  for (size_t r = 0; r < kHeight; ++r) {
+    for (size_t c = 0; c < kWidth; ++c) {
+      const auto& element = rotated_host[(kWidth - 1 - c) * kHeight + r];
+      EXPECT_EQ(element.index, host[r * kWidth + c].index);
+      EXPECT_EQ(element.value, host[r * kWidth + c].value);
+    }
+  }
+}
+
 struct NonPowerOfTwoElement {
   uint32_t words[6];
   bool operator==(const NonPowerOfTwoElement& other) const {

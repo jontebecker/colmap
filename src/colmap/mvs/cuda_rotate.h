@@ -5,6 +5,7 @@
 #include "colmap/util/cuda_to_hip.h"
 
 #include <cstddef>
+#include <type_traits>
 
 namespace colmap {
 namespace mvs {
@@ -28,6 +29,14 @@ void CudaRotate(const T* input,
 
 namespace internal {
 
+// Raw storage for one element, because shared memory cannot hold types with a
+// constructor such as hiprandState.
+template <typename T>
+struct alignas(T) RotateSlot {
+  static_assert(std::is_trivially_copyable_v<T>);
+  unsigned char bytes[sizeof(T)];
+};
+
 template <typename T, int kTileDim, int kBlockRows>
 __global__ void CudaRotateTiledKernel(T* output_data,
                                       const T* input_data,
@@ -35,7 +44,8 @@ __global__ void CudaRotateTiledKernel(T* output_data,
                                       const int height,
                                       const size_t input_pitch,
                                       const size_t output_pitch) {
-  __shared__ T tile[kTileDim][kTileDim + 1];
+  using Slot = RotateSlot<T>;
+  __shared__ Slot tile[kTileDim][kTileDim + 1];
 
   const size_t slice = blockIdx.z;
   const char* in_slice = reinterpret_cast<const char*>(input_data) +
@@ -53,7 +63,7 @@ __global__ void CudaRotateTiledKernel(T* output_data,
       const int in_y = base_y + threadIdx.y + i;
       if (in_y < height) {
         tile[threadIdx.y + i][threadIdx.x] =
-            *(reinterpret_cast<const T*>(
+            *(reinterpret_cast<const Slot*>(
                   in_slice + static_cast<size_t>(in_y) * input_pitch) +
               in_x);
       }
@@ -71,8 +81,8 @@ __global__ void CudaRotateTiledKernel(T* output_data,
       const int in_x_for_out = base_x + threadIdx.y + i;
       if (in_x_for_out < width) {
         const int out_y = width - 1 - in_x_for_out;
-        *(reinterpret_cast<T*>(out_slice +
-                               static_cast<size_t>(out_y) * output_pitch) +
+        *(reinterpret_cast<Slot*>(out_slice +
+                                  static_cast<size_t>(out_y) * output_pitch) +
           out_x) = tile[threadIdx.x][threadIdx.y + i];
       }
     }
