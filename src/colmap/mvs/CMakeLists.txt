@@ -108,6 +108,7 @@ if(CUDA_ENABLED)
         SRCS
             gpu_mat_prng.h gpu_mat_prng.cu
             gpu_mat_ref_image.h gpu_mat_ref_image.cu
+            gpu_memory.h gpu_memory.cc
             patch_match.h patch_match.cc
             patch_match_cuda.h patch_match_cuda.cu
         PUBLIC_LINK_LIBS
@@ -252,6 +253,11 @@ if(CUDA_ENABLED)
         SRCS gpu_mat_test.cu
         LINK_LIBS colmap_mvs_cuda
     )
+    COLMAP_ADD_TEST(
+        NAME gpu_memory_test
+        SRCS gpu_memory_test.cc
+        LINK_LIBS colmap_mvs_cuda
+    )
 endif()
 
 # ROCm HIP support for MVS (patch_match_stereo on AMD GPUs).
@@ -267,6 +273,7 @@ if(HIP_ENABLED)
         SRCS
             gpu_mat_prng.h gpu_mat_prng.cu
             gpu_mat_ref_image.h gpu_mat_ref_image.cu
+            gpu_memory.h gpu_memory.cc
             patch_match.h patch_match.cc
             patch_match_cuda.h patch_match_cuda.cu
         PUBLIC_LINK_LIBS
@@ -286,6 +293,11 @@ if(HIP_ENABLED)
     COLMAP_ADD_TEST(
         NAME gpu_mat_test
         SRCS gpu_mat_test.cu
+        LINK_LIBS colmap_mvs_cuda
+    )
+    COLMAP_ADD_TEST(
+        NAME gpu_memory_test
+        SRCS gpu_memory_test.cc
         LINK_LIBS colmap_mvs_cuda
     )
     set_source_files_properties(gpu_mat_test.cu PROPERTIES LANGUAGE HIP)

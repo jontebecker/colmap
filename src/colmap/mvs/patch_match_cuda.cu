@@ -1828,6 +1828,10 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
       ref_height_(0),
       rotation_in_half_pi_(0) {
   SetBestCudaDevice(std::stoi(options_.gpu_index));
+  int gpu_index = 0;
+  CUDA_SAFE_CALL(cudaGetDevice(&gpu_index));
+  memory_reservation_ =
+      std::make_unique<GpuMemoryReservation>(gpu_index, ComputeNumBytes());
   InitRefImage();
   InitSourceImages();
   InitTransforms();
@@ -1938,7 +1942,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
           cost_map_->View(),
           depth_map_->View(),
           normal_map_->View(),
-          ref_image_texture_->GetObj(),
+          ref_image_texture_[rotation_in_half_pi_]->GetObj(),
           ref_image_->sum_image->View(),
           ref_image_->squared_sum_image->View(),
           src_images_texture_->GetObj(),
@@ -2008,7 +2012,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       consistency_mask_->View(),                                              \
       sel_prob_map_->View(),                                                  \
       prev_sel_prob_map_->View(),                                             \
-      ref_image_texture_->GetObj(),                                           \
+      ref_image_texture_[rotation_in_half_pi_]->GetObj(),                     \
       ref_image_->sum_image->View(),                                          \
       ref_image_->squared_sum_image->View(),                                  \
       src_images_texture_->GetObj(),                                          \
@@ -2113,7 +2117,48 @@ void PatchMatchCuda::ComputeCudaConfig() {
   elem_wise_grid_size_.z = 1;
 }
 
+size_t PatchMatchCuda::ComputeNumBytes() const {
+  const Image& ref_image = problem_.images->at(problem_.ref_image_idx);
+  const size_t width = ref_image.GetWidth();
+  const size_t height = ref_image.GetHeight();
+  const size_t num_src_images = problem_.src_image_idxs.size();
+
+  size_t max_src_width = 0;
+  size_t max_src_height = 0;
+  for (const auto image_idx : problem_.src_image_idxs) {
+    const Image& image = problem_.images->at(image_idx);
+    max_src_width = std::max(max_src_width, image.GetWidth());
+    max_src_height = std::max(max_src_height, image.GetHeight());
+  }
+
+  // Rotate() needs a second block for each of these arrays.
+  size_t num_bytes = 2 * (GpuMat<curandState>::GetNumBytes(width, height) +
+                          GpuMat<float>::GetNumBytes(width, height) +
+                          GpuMat<float>::GetNumBytes(width, height, 3) +
+                          GpuMat<uint8_t>::GetNumBytes(width, height) +
+                          2 * GpuMat<float>::GetNumBytes(width, height));
+  // Cost, current and previous selection probabilities, and one more block that
+  // Rotate() uses for each of them in turn.
+  num_bytes += 4 * GpuMat<float>::GetNumBytes(width, height, num_src_images);
+  num_bytes += GpuMat<float>::GetNumBytes(
+      std::max(width, height), num_src_images, 2);
+  if (options_.filter) {
+    num_bytes +=
+        2 * GpuMat<uint8_t>::GetNumBytes(width, height, num_src_images);
+  }
+
+  // Textures.
+  num_bytes += 4 * width * height;
+  num_bytes += max_src_width * max_src_height * num_src_images *
+               (options_.geom_consistency ? 1 + sizeof(float) : 1);
+  return num_bytes;
+}
+
 void PatchMatchCuda::BindRefImageTexture() {
+  if (ref_image_texture_[rotation_in_half_pi_] != nullptr) {
+    return;
+  }
+
   cudaTextureDesc texture_desc;
   memset(&texture_desc, 0, sizeof(texture_desc));
   texture_desc.addressMode[0] = cudaAddressModeBorder;
@@ -2122,8 +2167,9 @@ void PatchMatchCuda::BindRefImageTexture() {
   texture_desc.filterMode = cudaFilterModePoint;
   texture_desc.readMode = cudaReadModeNormalizedFloat;
   texture_desc.normalizedCoords = false;
-  ref_image_texture_ = CudaArrayLayeredTexture<uint8_t>::FromGpuMat(
-      texture_desc, *ref_image_->image);
+  ref_image_texture_[rotation_in_half_pi_] =
+      CudaArrayLayeredTexture<uint8_t>::FromGpuMat(texture_desc,
+                                                   *ref_image_->image);
 }
 
 void PatchMatchCuda::InitRefImage() {

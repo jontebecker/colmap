@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "colmap/mvs/gpu_memory.h"
+
+#include "colmap/mvs/gpu_mat.h"
+
+#include <chrono>
+#include <future>
+#include <memory>
+
+#include <gtest/gtest.h>
+
+namespace colmap {
+namespace mvs {
+namespace {
+
+size_t GetNumFreeBytes() {
+  size_t num_free_bytes = 0;
+  size_t num_total_bytes = 0;
+  CUDA_SAFE_CALL(cudaMemGetInfo(&num_free_bytes, &num_total_bytes));
+  return num_free_bytes;
+}
+
+// The pool only tries again if it could return unused blocks.
+bool HasUnusedMemory() {
+  int num_calls = 0;
+  GpuMemoryPool::Get().TryAllocate([&num_calls]() {
+    ++num_calls;
+    return cudaErrorMemoryAllocation;
+  });
+  return num_calls == 2;
+}
+
+TEST(GpuMemoryPool, FreesImmediatelyByDefault) {
+  GpuMemoryPool& pool = GpuMemoryPool::Get();
+  pool.Free(pool.Allocate(1 << 20));
+  EXPECT_FALSE(HasUnusedMemory());
+  EXPECT_EQ(pool.Allocate(0), nullptr);
+}
+
+TEST(GpuMemoryPool, ReusesBlocksOfSimilarSize) {
+  GpuMemoryPool& pool = GpuMemoryPool::Get();
+  pool.SetKeep(true);
+  void* ptr = pool.Allocate(1 << 20);
+  pool.Free(ptr);
+  void* small_ptr = pool.Allocate(1 << 10);
+  EXPECT_NE(small_ptr, ptr);
+  EXPECT_EQ(pool.Allocate((1 << 20) - 1), ptr);
+  pool.Free(small_ptr);
+  pool.Free(ptr);
+  pool.SetKeep(false);
+  EXPECT_FALSE(HasUnusedMemory());
+}
+
+TEST(GpuMemoryPool, ReusesBlockForRotatedMat) {
+  GpuMemoryPool::Get().SetKeep(true);
+  const float* ptr = nullptr;
+  {
+    const GpuMat<float> mat(300, 200, 4);
+    ptr = mat.GetPtr();
+  }
+  {
+    const GpuMat<float> rotated_mat(200, 300, 4);
+    EXPECT_EQ(rotated_mat.GetPtr(), ptr);
+  }
+  GpuMemoryPool::Get().SetKeep(false);
+}
+
+TEST(GpuMemoryPool, ReturnsUnusedBlocksIfOutOfMemory) {
+  GpuMemoryPool& pool = GpuMemoryPool::Get();
+  pool.SetKeep(true);
+  pool.Free(pool.Allocate(1 << 20));
+  int num_calls = 0;
+  EXPECT_EQ(pool.TryAllocate([&num_calls]() {
+    return ++num_calls == 1 ? cudaErrorMemoryAllocation : cudaSuccess;
+  }),
+            cudaSuccess);
+  EXPECT_EQ(num_calls, 2);
+  EXPECT_FALSE(HasUnusedMemory());
+  pool.SetKeep(false);
+}
+
+TEST(GpuMemoryReservation, WaitsUntilMemoryIsReleased) {
+  const size_t num_bytes = GetNumFreeBytes() / 100 * 60;
+  auto reservation = std::make_unique<GpuMemoryReservation>(0, num_bytes);
+  std::future<void> other = std::async(std::launch::async, [num_bytes]() {
+    const GpuMemoryReservation other_reservation(0, num_bytes);
+  });
+  EXPECT_EQ(other.wait_for(std::chrono::milliseconds(300)),
+            std::future_status::timeout);
+  reservation.reset();
+  EXPECT_EQ(other.wait_for(std::chrono::seconds(30)),
+            std::future_status::ready);
+}
+
+TEST(GpuMemoryReservation, SharesDeviceIfMemoryFits) {
+  const size_t num_bytes = GetNumFreeBytes() / 100 * 30;
+  const GpuMemoryReservation reservation(0, num_bytes);
+  std::async(std::launch::async, [num_bytes]() {
+    const GpuMemoryReservation other_reservation(0, num_bytes);
+  }).get();
+}
+
+TEST(GpuMemoryReservation, KeepsMemoryOnlyIfItFits) {
+  GpuMemoryPool& pool = GpuMemoryPool::Get();
+  {
+    const GpuMemoryReservation reservation(0, 1 << 20);
+    pool.Free(pool.Allocate(1 << 20));
+    EXPECT_TRUE(HasUnusedMemory());
+  }
+  {
+    // Alone on the device, so it starts although it does not fit.
+    const GpuMemoryReservation reservation(0, 2 * GetNumFreeBytes());
+    pool.Free(pool.Allocate(1 << 20));
+    EXPECT_FALSE(HasUnusedMemory());
+  }
+}
+
+}  // namespace
+}  // namespace mvs
+}  // namespace colmap

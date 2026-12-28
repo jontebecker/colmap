@@ -7,6 +7,7 @@
 #include "colmap/mvs/gpu_mat.h"
 #include "colmap/mvs/gpu_mat_prng.h"
 #include "colmap/mvs/gpu_mat_ref_image.h"
+#include "colmap/mvs/gpu_memory.h"
 #include "colmap/mvs/image.h"
 #include "colmap/mvs/normal_map.h"
 #include "colmap/mvs/patch_match.h"
@@ -37,6 +38,10 @@ class PatchMatchCuda {
 
   void ComputeCudaConfig();
 
+  // Device memory needed at most at the same time, including the blocks that
+  // the memory pool keeps.
+  size_t ComputeNumBytes() const;
+
   void BindRefImageTexture();
 
   void InitRefImage();
@@ -49,6 +54,9 @@ class PatchMatchCuda {
 
   const PatchMatchOptions options_;
   const PatchMatch::Problem problem_;
+
+  // Declared before all other device memory, so that it is released last.
+  std::unique_ptr<GpuMemoryReservation> memory_reservation_;
 
   // Dimensions for sweeping from top to bottom, i.e. one thread per column.
   dim3 sweep_block_size_;
@@ -65,8 +73,9 @@ class PatchMatchCuda {
   // calls to `rotate` mod 4.
   int rotation_in_half_pi_;
 
-  // Reference and source image input data.
-  std::unique_ptr<CudaArrayLayeredTexture<uint8_t>> ref_image_texture_;
+  // Reference and source image input data. The reference image has one texture
+  // for each value of rotation_in_half_pi_.
+  std::unique_ptr<CudaArrayLayeredTexture<uint8_t>> ref_image_texture_[4];
   std::unique_ptr<CudaArrayLayeredTexture<uint8_t>> src_images_texture_;
   std::unique_ptr<CudaArrayLayeredTexture<float>> src_depth_maps_texture_;
 

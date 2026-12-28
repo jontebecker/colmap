@@ -2,12 +2,14 @@
 
 #pragma once
 
+#include "colmap/mvs/gpu_memory.h"
 #include "colmap/mvs/mat.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/endian.h"
 #include "colmap/util/logging.h"
 #include "colmap/util/string.h"
 
+#include <algorithm>
 #include <fstream>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -87,6 +89,12 @@ class GpuMat {
   GpuMat(const size_t width, const size_t height, const size_t depth = 1);
   ~GpuMat();
 
+  // Device memory of an array of the given size. It is the same for the rotated
+  // array, so that both can use the same block of the memory pool.
+  static size_t GetNumBytes(const size_t width,
+                            const size_t height,
+                            const size_t depth = 1);
+
   GpuMat(const GpuMat&) = delete;
   GpuMat& operator=(const GpuMat&) = delete;
   GpuMat(GpuMat&&) = delete;
@@ -133,6 +141,11 @@ class GpuMat {
   const static size_t kBlockDimX = 32;
   const static size_t kBlockDimY = 16;
 
+  // Rows start at multiples of this number of bytes.
+  const static size_t kPitchAlignment = 512;
+
+  static size_t ComputePitch(const size_t width);
+
   T* array_ptr_;
 
   size_t pitch_;
@@ -155,18 +168,34 @@ class GpuMat {
 
 template <typename T>
 GpuMat<T>::GpuMat(const size_t width, const size_t height, const size_t depth)
-    : array_ptr_(nullptr), width_(width), height_(height), depth_(depth) {
-  CUDA_SAFE_CALL(cudaMallocPitch(
-      (void**)&array_ptr_, &pitch_, width_ * sizeof(T), height_ * depth_));
+    : array_ptr_(nullptr),
+      pitch_(ComputePitch(width)),
+      width_(width),
+      height_(height),
+      depth_(depth) {
+  array_ptr_ = static_cast<T*>(
+      GpuMemoryPool::Get().Allocate(GetNumBytes(width_, height_, depth_)));
 
   ComputeCudaConfig();
 }
 
 template <typename T>
 GpuMat<T>::~GpuMat() {
-  // Errors during destruction would be invisible to callers anyway; explicitly
-  // discard the return value so HIP's [[nodiscard]] cudaFree does not warn.
-  (void)cudaFree(array_ptr_);
+  GpuMemoryPool::Get().Free(array_ptr_);
+}
+
+template <typename T>
+size_t GpuMat<T>::ComputePitch(const size_t width) {
+  return (width * sizeof(T) + kPitchAlignment - 1) / kPitchAlignment *
+         kPitchAlignment;
+}
+
+template <typename T>
+size_t GpuMat<T>::GetNumBytes(const size_t width,
+                              const size_t height,
+                              const size_t depth) {
+  return std::max(ComputePitch(width) * height, ComputePitch(height) * width) *
+         depth;
 }
 
 template <typename T>

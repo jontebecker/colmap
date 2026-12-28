@@ -3,6 +3,7 @@
 #pragma once
 
 #include "colmap/mvs/gpu_mat.h"
+#include "colmap/mvs/gpu_memory.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/logging.h"
 
@@ -113,7 +114,9 @@ CudaArrayLayeredTexture<T>::CudaArrayLayeredTexture(
 
   cudaExtent extent = make_cudaExtent(width_, height_, depth_);
   cudaChannelFormatDesc fmt = cudaCreateChannelDesc<T>();
-  CUDA_SAFE_CALL(cudaMalloc3DArray(&array_, &fmt, extent, cudaArrayLayered));
+  CUDA_SAFE_CALL(GpuMemoryPool::Get().TryAllocate([&]() {
+    return cudaMalloc3DArray(&array_, &fmt, extent, cudaArrayLayered);
+  }));
 
   memset(&resource_desc_, 0, sizeof(resource_desc_));
   resource_desc_.resType = cudaResourceTypeArray;
