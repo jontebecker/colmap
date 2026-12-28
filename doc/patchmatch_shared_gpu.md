@@ -72,6 +72,18 @@ With an earlier version (same idea, but separate memory for the two orientations
 | A100 80 GB, terrace | 2000 px, 1 | 128.8 | - | 90.0 | **69.5** | 66.8 | - |
 | A100 80 GB, terrace | 2000 px, 2 | 91.9 | - | - | **40.9** | 38.8 | - |
 
+### Later versions
+
+The rows above are from the first version. These are from this branch, with idle memory that belongs to the device, pre-rotated reference images, a tiled rotation and a parallel initial cost. RTX 4060 Laptop, the 53 own images, `window_step 2`, seconds and highest GPU memory in use:
+
+| System, size | COLMAP `main`, 1 worker | 1 worker | 2 | 4 |
+| --- | --- | --- | --- | --- |
+| Windows 11, 1000 px | 404.8 | 85.6 | - | **65.9 and 65.6** (2354 MB) |
+| Windows 11, 2000 px | 943.1 | - | 270.6 (4057 MB) | **259.5** (6361 MB) |
+| WSL2, 2000 px | - | - | - | **264.1 and 262.4** (6395 MB) |
+
+On Windows all 212 maps are byte-identical to those of `main` (`64ab1902`), built with the same tools (MSVC 14.44, CUDA 13.5). Builds with different CUDA versions do not give identical bytes: between CUDA 13.5 on Windows and 12.0 under WSL2, the final depths at 300 px differ by 0.03 % in the median, and 97.8 % of them by less than 1 %.
+
 - **How many workers?** Two to four on the laptop and the L4, four to eight on the A100. More gain little: with the 76 images on the A100, 32 workers were 14 % faster than four at 1000 px, but used 14.3 instead of 2.2 GB of GPU memory. At 2000 px, 16 workers were no faster than eight and used 25.6 GB. The smaller the images, the less of the GPU one image fills and the more the change helps.
 - **Energy:** on the A100 80 GB at 1000 px, one image took 1483 J with `main`, 270 J with one worker of this branch, 154 J with eight and 173 J with sixteen. On the A100 40 GB at 2000 px it was 1073 J before and 841 J with four workers (mean power reported by `nvidia-smi` times run time).
 - **Tried without gain:** at least six instead of four blocks per processor (`__launch_bounds__` of the cooperative kernel). On the A100 40 GB this took 271 instead of 201 s with one worker and 103 instead of 93 s with sixteen, on the laptop 15.9 instead of 15.0 s with four workers at 300 px.
@@ -100,10 +112,9 @@ Data:
 
 Not tested:
 
-- AMD GPUs (HIP): not even compiled.
+- AMD GPUs (HIP): not even compiled. One known compile error was fixed without a HIP compiler at hand.
 - Blackwell, Hopper, Turing and older NVIDIA GPUs with this change.
-- Several GPUs in one computer, and native Windows.
-- `gpu_memory_test` and `gpu_mat_test` pass, but were run with a small stand-in for GoogleTest.
+- Several GPUs in one computer.
 - Other programs that take a lot of GPU memory while COLMAP is running.
 
 Three numbers are fixed and were not tuned: 90 % of the free memory is shared out, a block is only reused for a request of exactly its size, and rows start at multiples of 512 bytes.
