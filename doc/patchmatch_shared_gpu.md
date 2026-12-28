@@ -40,8 +40,9 @@ So there are two brakes, and either one alone is enough to serialize the workers
 Memory is shared out according to what is free, so that more workers do not end in an error:
 
 - Before an image starts, the worker works out how much memory it needs, and **waits until it fits** next to the images of the other workers.
+- **Between two images no worker owns memory.** The blocks of a finished image stay allocated as one set that belongs to the device, and the next image takes the set over, whichever worker computes it. Idle sets count as used memory. If an image only fits without them, the oldest are freed first.
 - An image that is alone on the device always starts. If it does not fit together with the kept memory, nothing is kept, and it needs no more than before.
-- If the device is out of memory anyway, the unused blocks are returned and the allocation is tried once more.
+- If the device is out of memory anyway, the unused blocks of the worker and the idle sets are returned and the allocation is tried once more.
 
 Why this matters: an early version without these rules ran out of memory on the L4 (four workers, 2000 px). On the laptop under WSL the driver moved the overflow into main memory instead, and four workers took 950 s. With the rules the same run takes 289 s.
 
@@ -105,7 +106,7 @@ Not tested:
 - `gpu_memory_test` and `gpu_mat_test` pass, but were run with a small stand-in for GoogleTest.
 - Other programs that take a lot of GPU memory while COLMAP is running.
 
-Three numbers are fixed and were not tuned: 90 % of the free memory is shared out, a block is reused for requests down to 80 % of its size, and rows start at multiples of 512 bytes.
+Three numbers are fixed and were not tuned: 90 % of the free memory is shared out, a block is only reused for a request of exactly its size, and rows start at multiples of 512 bytes.
 
 ## Reproduce
 

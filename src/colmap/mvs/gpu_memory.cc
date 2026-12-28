@@ -12,6 +12,8 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 namespace colmap {
 namespace mvs {
@@ -23,9 +25,23 @@ constexpr double kUsableMemoryRatio = 0.9;
 
 constexpr int kMaxFastDevices = 64;
 
+// The blocks of one finished problem.
+using BlockSet = std::vector<GpuMemoryBlock>;
+
+size_t GetNumBytes(const BlockSet& blocks) {
+  size_t num_bytes = 0;
+  for (const GpuMemoryBlock& block : blocks) {
+    num_bytes += block.num_bytes;
+  }
+  return num_bytes;
+}
+
 struct DeviceState {
   size_t num_reserved_bytes = 0;
   int num_problems = 0;
+  // Blocks that no problem uses, oldest first. They stay together, so that a
+  // similar problem finds a block for each of its arrays.
+  std::vector<BlockSet> idle_block_sets;
   uint64_t next_ticket = 0;
   std::deque<uint64_t> waiting_tickets;
 };
@@ -34,8 +50,7 @@ struct DeviceStates {
   std::mutex mutex;
   std::condition_variable released;
   std::map<int, DeviceState> states;
-  std::vector<GpuMemoryPool*> pools;
-  std::atomic<int> retention_depth{0};
+  int num_retention_scopes = 0;
   std::array<std::atomic<size_t>, kMaxFastDevices> fast_allocated_bytes{};
   std::mutex extra_alloc_mutex;
   std::map<int, size_t> extra_allocated_bytes;
@@ -88,31 +103,49 @@ size_t GetAllocatedBytes(const int gpu_index) {
   return it != devices.extra_allocated_bytes.end() ? it->second : 0;
 }
 
+void FreeBlocks(const BlockSet& blocks) {
+  if (blocks.empty()) {
+    return;
+  }
+  int prev_gpu_index = 0;
+  (void)cudaGetDevice(&prev_gpu_index);
+  int gpu_index = prev_gpu_index;
+  for (const GpuMemoryBlock& block : blocks) {
+    if (block.gpu_index != gpu_index) {
+      gpu_index = block.gpu_index;
+      (void)cudaSetDevice(gpu_index);
+    }
+    // Errors during destruction would be invisible to callers anyway;
+    // explicitly discard the return value so HIP's [[nodiscard]] cudaFree does
+    // not warn.
+    (void)cudaFree(block.ptr);
+    SubAllocatedBytes(block.gpu_index, block.num_bytes);
+  }
+  if (gpu_index != prev_gpu_index) {
+    (void)cudaSetDevice(prev_gpu_index);
+  }
+}
+
 }  // namespace
 
 GpuMemoryPool::ScopedRetention::ScopedRetention() {
-  GetDeviceStates().retention_depth.fetch_add(1, std::memory_order_acq_rel);
+  DeviceStates& devices = GetDeviceStates();
+  std::lock_guard<std::mutex> lock(devices.mutex);
+  devices.num_retention_scopes += 1;
 }
 
 GpuMemoryPool::ScopedRetention::~ScopedRetention() {
   DeviceStates& devices = GetDeviceStates();
-  if (devices.retention_depth.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    std::vector<Block> to_free;
-    {
-      std::lock_guard<std::mutex> lock(devices.mutex);
-      if (devices.retention_depth.load(std::memory_order_acquire) == 0) {
-        for (GpuMemoryPool* pool : devices.pools) {
-          pool->TakeIdleUnusedBlocks(/*gpu_index=*/-1, &to_free);
-        }
-      }
+  std::lock_guard<std::mutex> lock(devices.mutex);
+  devices.num_retention_scopes -= 1;
+  if (devices.num_retention_scopes > 0) {
+    return;
+  }
+  for (auto& [_, state] : devices.states) {
+    for (const BlockSet& blocks : state.idle_block_sets) {
+      FreeBlocks(blocks);
     }
-    for (const Block& block : to_free) {
-      (void)cudaFree(block.ptr);
-      SubAllocatedBytes(block.gpu_index, block.num_bytes);
-    }
-    if (!to_free.empty()) {
-      devices.released.notify_all();
-    }
+    state.idle_block_sets.clear();
   }
 }
 
@@ -121,145 +154,41 @@ GpuMemoryPool& GpuMemoryPool::Get() {
   return pool;
 }
 
-GpuMemoryPool::GpuMemoryPool() {
-  DeviceStates& devices = GetDeviceStates();
-  std::lock_guard<std::mutex> lock(devices.mutex);
-  devices.pools.push_back(this);
-}
-
-GpuMemoryPool::~GpuMemoryPool() {
-  {
-    DeviceStates& devices = GetDeviceStates();
-    std::lock_guard<std::mutex> lock(devices.mutex);
-    devices.pools.erase(
-        std::remove(devices.pools.begin(), devices.pools.end(), this),
-        devices.pools.end());
-  }
-  Clear();
-}
-
-bool GpuMemoryPool::HasUnusedBlocks() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return !unused_.empty();
-}
-
-size_t GpuMemoryPool::GetUnusedBytesForDevice(const int gpu_index) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  size_t bytes = 0;
-  for (const Block& block : unused_) {
-    if (block.gpu_index == gpu_index) {
-      bytes += block.num_bytes;
-    }
-  }
-  return bytes;
-}
-
-void GpuMemoryPool::TakeIdleUnusedBlocks(const int gpu_index,
-                                         std::vector<Block>* out) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (in_reservation_ || unused_.empty()) {
-    return;
-  }
-  if (gpu_index < 0) {
-    out->insert(out->end(), unused_.begin(), unused_.end());
-    unused_.clear();
-    unused_bytes_ = 0;
-    return;
-  }
-  auto it = unused_.begin();
-  while (it != unused_.end()) {
-    if (it->gpu_index == gpu_index) {
-      unused_bytes_ -= it->num_bytes;
-      out->push_back(*it);
-      it = unused_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void GpuMemoryPool::BeginReservation(const bool keep,
-                                     const size_t budget_bytes) {
-  std::vector<Block> to_free;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    in_reservation_ = true;
-    keep_ = keep;
-    budget_bytes_ = budget_bytes;
-    if (!keep_) {
-      to_free.swap(unused_);
-      unused_bytes_ = 0;
-    }
-  }
-  for (const Block& block : to_free) {
-    (void)cudaFree(block.ptr);
-    SubAllocatedBytes(block.gpu_index, block.num_bytes);
-  }
-}
-
-void GpuMemoryPool::EndReservation(const bool retain) {
-  std::vector<Block> to_free;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    in_reservation_ = false;
-    budget_bytes_ = 0;
-    if (!retain || !keep_) {
-      keep_ = false;
-      to_free.swap(unused_);
-      unused_bytes_ = 0;
-    }
-  }
-  for (const Block& block : to_free) {
-    (void)cudaFree(block.ptr);
-    SubAllocatedBytes(block.gpu_index, block.num_bytes);
-  }
-}
+GpuMemoryPool::~GpuMemoryPool() { Clear(); }
 
 void* GpuMemoryPool::Allocate(const size_t num_bytes) {
   if (num_bytes == 0) {
     return nullptr;
   }
 
-  int gpu_index = 0;
-  CUDA_SAFE_CALL(cudaGetDevice(&gpu_index));
+  GpuMemoryBlock block{nullptr, num_bytes, 0};
+  CUDA_SAFE_CALL(cudaGetDevice(&block.gpu_index));
 
-  Block block{nullptr, num_bytes, gpu_index};
-  bool found = false;
-  bool clear_stale = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    // Match exact size on the same device: GpuMat::GetNumBytes() is symmetric
-    // under 90-degree rotation, so rotated buffers have identical byte sizes.
-    // Allowing larger blocks to satisfy smaller requests lets smaller arrays
-    // steal larger blocks and orphan blocks outside the reservation budget.
-    for (auto it = unused_.begin(); it != unused_.end(); ++it) {
-      if (it->gpu_index == gpu_index && it->num_bytes == num_bytes) {
-        block = *it;
-        unused_bytes_ -= block.num_bytes;
-        unused_.erase(it);
-        found = true;
-        break;
-      }
-    }
-    if (!found && keep_ && budget_bytes_ > 0 && !unused_.empty() &&
+  // Match exact size on the same device: GpuMat::GetNumBytes() is symmetric
+  // under 90-degree rotation, so rotated buffers have identical byte sizes.
+  // Allowing larger blocks to satisfy smaller requests lets smaller arrays
+  // steal larger blocks and orphan blocks outside the reservation budget.
+  const auto it = std::find_if(
+      unused_.begin(), unused_.end(), [&block](const GpuMemoryBlock& unused) {
+        return unused.gpu_index == block.gpu_index &&
+               unused.num_bytes == block.num_bytes;
+      });
+  if (it != unused_.end()) {
+    block = *it;
+    unused_.erase(it);
+    unused_bytes_ -= block.num_bytes;
+  } else {
+    if (budget_bytes_ > 0 &&
         used_bytes_ + unused_bytes_ + num_bytes > budget_bytes_) {
       // Stale blocks from a previous differently-sized image no longer fit
       // within this problem's reservation budget; drop them before cudaMalloc.
-      clear_stale = true;
+      Clear();
     }
+    CUDA_SAFE_CALL(TryAllocate(
+        [&block]() { return cudaMalloc(&block.ptr, block.num_bytes); }));
+    AddAllocatedBytes(block.gpu_index, block.num_bytes);
   }
-
-  if (clear_stale) {
-    Clear();
-  }
-
-  if (!found) {
-    CUDA_SAFE_CALL(TryAllocate([&block]() {
-      return cudaMalloc(&block.ptr, block.num_bytes);
-    }));
-    AddAllocatedBytes(gpu_index, block.num_bytes);
-  }
-  used_[block.ptr] = {block.num_bytes, block.gpu_index};
+  used_[block.ptr] = block;
   used_bytes_ += block.num_bytes;
   return block.ptr;
 }
@@ -269,104 +198,139 @@ void GpuMemoryPool::Free(void* ptr) {
     return;
   }
   const auto it = used_.find(ptr);
-  if (it != used_.end()) {
-    const UsedBlock info = it->second;
-    used_.erase(it);
-    used_bytes_ = used_bytes_ >= info.num_bytes ? used_bytes_ - info.num_bytes
-                                                : 0;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (keep_) {
-        unused_.push_back({ptr, info.num_bytes, info.gpu_index});
-        unused_bytes_ += info.num_bytes;
-        return;
-      }
-    }
-    // Errors during destruction would be invisible to callers anyway;
-    // explicitly discard the return value so HIP's [[nodiscard]] cudaFree does
-    // not warn.
+  if (it == used_.end()) {
     (void)cudaFree(ptr);
-    SubAllocatedBytes(info.gpu_index, info.num_bytes);
     return;
   }
-  (void)cudaFree(ptr);
+  const GpuMemoryBlock block = it->second;
+  used_.erase(it);
+  used_bytes_ -= block.num_bytes;
+  if (keep_) {
+    unused_.push_back(block);
+    unused_bytes_ += block.num_bytes;
+  } else {
+    FreeBlocks({block});
+  }
 }
 
 void GpuMemoryPool::SetKeep(const bool keep) {
-  std::vector<Block> to_free;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    keep_ = keep;
-    if (!keep_) {
-      to_free.swap(unused_);
-      unused_bytes_ = 0;
-    }
-  }
-  for (const Block& block : to_free) {
-    (void)cudaFree(block.ptr);
-    SubAllocatedBytes(block.gpu_index, block.num_bytes);
+  keep_ = keep;
+  if (!keep_) {
+    Clear();
   }
 }
 
 void GpuMemoryPool::Clear() {
-  std::vector<Block> to_free;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    to_free.swap(unused_);
-    unused_bytes_ = 0;
+  FreeBlocks(unused_);
+  unused_.clear();
+  unused_bytes_ = 0;
+}
+
+bool GpuMemoryPool::ReleaseUnusedBlocks() {
+  bool released = !unused_.empty();
+  Clear();
+
+  int gpu_index = 0;
+  CUDA_SAFE_CALL(cudaGetDevice(&gpu_index));
+  DeviceStates& devices = GetDeviceStates();
+  std::lock_guard<std::mutex> lock(devices.mutex);
+  std::vector<BlockSet>& idle_sets = devices.states[gpu_index].idle_block_sets;
+  released = released || !idle_sets.empty();
+  for (const BlockSet& blocks : idle_sets) {
+    FreeBlocks(blocks);
   }
-  for (const Block& block : to_free) {
-    (void)cudaFree(block.ptr);
-    SubAllocatedBytes(block.gpu_index, block.num_bytes);
-  }
+  idle_sets.clear();
+  return released;
+}
+
+void GpuMemoryPool::BeginReservation(const bool keep,
+                                     const size_t budget_bytes,
+                                     std::vector<GpuMemoryBlock> blocks) {
+  Clear();
+  keep_ = keep;
+  budget_bytes_ = budget_bytes;
+  unused_ = std::move(blocks);
+  unused_bytes_ = GetNumBytes(unused_);
+}
+
+std::vector<GpuMemoryBlock> GpuMemoryPool::EndReservation() {
+  keep_ = false;
+  budget_bytes_ = 0;
+  unused_bytes_ = 0;
+  return std::exchange(unused_, {});
 }
 
 GpuMemoryReservation::GpuMemoryReservation(const int gpu_index,
-                                           const size_t num_bytes)
-    : gpu_index_(gpu_index), num_bytes_(num_bytes) {
-  GpuMemoryPool& own_pool = GpuMemoryPool::Get();
+                                           const size_t num_pool_bytes,
+                                           const size_t num_texture_bytes)
+    : gpu_index_(gpu_index), num_bytes_(num_pool_bytes + num_texture_bytes) {
   DeviceStates& devices = GetDeviceStates();
   std::unique_lock<std::mutex> lock(devices.mutex);
   DeviceState& state = devices.states[gpu_index_];
+  std::vector<BlockSet>& idle_sets = state.idle_block_sets;
 
-  auto reclaim_other_idle = [&]() -> bool {
-    std::vector<GpuMemoryPool::Block> to_free;
-    for (GpuMemoryPool* pool : devices.pools) {
-      if (pool != &own_pool) {
-        pool->TakeIdleUnusedBlocks(gpu_index_, &to_free);
+  // The largest and then newest set of idle blocks that the problem can take
+  // over without exceeding its own share.
+  auto find_reusable_set = [&]() {
+    auto best = idle_sets.end();
+    size_t num_best_bytes = 0;
+    for (auto it = idle_sets.begin(); it != idle_sets.end(); ++it) {
+      const size_t num_set_bytes = GetNumBytes(*it);
+      if (num_set_bytes <= num_pool_bytes && num_set_bytes >= num_best_bytes) {
+        best = it;
+        num_best_bytes = num_set_bytes;
       }
     }
-    if (to_free.empty()) {
-      return false;
-    }
-    lock.unlock();
-    for (const auto& block : to_free) {
-      (void)cudaFree(block.ptr);
-      SubAllocatedBytes(block.gpu_index, block.num_bytes);
-    }
-    lock.lock();
-    return true;
+    return best;
   };
 
-  auto check_fits = [&]() -> bool {
-    const size_t own_unused = own_pool.GetUnusedBytesForDevice(gpu_index_);
-    const size_t additional_bytes =
-        num_bytes_ > own_unused ? num_bytes_ - own_unused : 0;
-    size_t num_free_bytes = 0;
-    size_t num_total_bytes = 0;
-    CUDA_SAFE_CALL(cudaMemGetInfo(&num_free_bytes, &num_total_bytes));
-    const size_t num_usable_free_bytes =
-        static_cast<size_t>(kUsableMemoryRatio * num_free_bytes);
-    // Recompute total usable memory dynamically so memory freed by other
-    // processes becomes available without waiting for all workers to drain.
-    const size_t num_available_bytes = std::min(
-        num_total_bytes, num_free_bytes + GetAllocatedBytes(gpu_index_));
-    const size_t num_usable_total_bytes =
-        static_cast<size_t>(kUsableMemoryRatio * num_available_bytes);
-    // The first condition covers problems that have not allocated everything
-    // yet, the second one other programs that use the same device.
-    return state.num_reserved_bytes + num_bytes_ <= num_usable_total_bytes &&
-           additional_bytes <= num_usable_free_bytes;
+  // Returns the oldest idle blocks to the device as long as the problem only
+  // fits without them. This keeps the lock, although cudaFree waits for the
+  // work of the other threads, so that nobody else counts on the memory yet.
+  auto make_fit = [&]() -> bool {
+    while (true) {
+      const auto reusable = find_reusable_set();
+      const size_t num_reusable_bytes =
+          reusable != idle_sets.end() ? GetNumBytes(*reusable) : 0;
+      size_t num_idle_bytes = 0;
+      for (const BlockSet& blocks : idle_sets) {
+        num_idle_bytes += GetNumBytes(blocks);
+      }
+
+      size_t num_free_bytes = 0;
+      size_t num_total_bytes = 0;
+      CUDA_SAFE_CALL(cudaMemGetInfo(&num_free_bytes, &num_total_bytes));
+      const size_t num_usable_free_bytes =
+          static_cast<size_t>(kUsableMemoryRatio * num_free_bytes);
+      // Recompute total usable memory dynamically so memory freed by other
+      // processes becomes available without waiting for all workers to drain.
+      const size_t num_available_bytes = std::min(
+          num_total_bytes, num_free_bytes + GetAllocatedBytes(gpu_index_));
+      const size_t num_usable_total_bytes =
+          static_cast<size_t>(kUsableMemoryRatio * num_available_bytes);
+
+      const size_t num_needed_bytes = state.num_reserved_bytes + num_bytes_;
+      if (num_needed_bytes > num_usable_total_bytes) {
+        return false;
+      }
+      // The first condition covers problems that have not allocated everything
+      // yet, the second one other programs that use the same device.
+      if (num_needed_bytes + num_idle_bytes - num_reusable_bytes <=
+              num_usable_total_bytes &&
+          num_bytes_ - num_reusable_bytes <= num_usable_free_bytes) {
+        return true;
+      }
+
+      auto oldest = idle_sets.begin();
+      if (oldest != idle_sets.end() && oldest == reusable) {
+        ++oldest;
+      }
+      if (oldest == idle_sets.end()) {
+        return false;
+      }
+      FreeBlocks(*oldest);
+      idle_sets.erase(oldest);
+    }
   };
 
   struct TicketGuard {
@@ -391,11 +355,7 @@ GpuMemoryReservation::GpuMemoryReservation(const int gpu_index,
                                  : (!state.waiting_tickets.empty() &&
                                     state.waiting_tickets.front() == ticket);
     if (is_turn) {
-      fits = check_fits();
-      if (!fits && reclaim_other_idle()) {
-        // Re-check turn and memory after reclaiming idle pools unlocked.
-        continue;
-      }
+      fits = make_fit();
       if (fits || state.num_problems == 0) {
         break;
       }
@@ -419,30 +379,47 @@ GpuMemoryReservation::GpuMemoryReservation(const int gpu_index,
   }
   state.num_reserved_bytes += num_bytes_;
   state.num_problems += 1;
+  BlockSet blocks;
+  if (fits) {
+    const auto reusable = find_reusable_set();
+    if (reusable != idle_sets.end()) {
+      blocks = std::move(*reusable);
+      idle_sets.erase(reusable);
+    }
+  } else {
+    for (const BlockSet& idle_blocks : idle_sets) {
+      FreeBlocks(idle_blocks);
+    }
+    idle_sets.clear();
+  }
   const bool notify_next = !state.waiting_tickets.empty();
   lock.unlock();
   if (notify_next) {
     devices.released.notify_all();
   }
-  own_pool.BeginReservation(fits, fits ? num_bytes_ : 0);
+  GpuMemoryPool::Get().BeginReservation(
+      fits, fits ? num_pool_bytes : 0, std::move(blocks));
 }
 
 GpuMemoryReservation::~GpuMemoryReservation() {
+  BlockSet blocks = GpuMemoryPool::Get().EndReservation();
+  // The next problem may use the blocks on the stream of another thread.
+  const bool reusable =
+      !blocks.empty() && cudaStreamSynchronize(nullptr) == cudaSuccess;
+
   DeviceStates& devices = GetDeviceStates();
-  bool retain = false;
-  {
-    std::lock_guard<std::mutex> lock(devices.mutex);
-    const DeviceState& state = devices.states[gpu_index_];
-    retain = devices.retention_depth.load(std::memory_order_acquire) > 0 &&
-             state.waiting_tickets.empty();
+  std::unique_lock<std::mutex> lock(devices.mutex);
+  DeviceState& state = devices.states[gpu_index_];
+  if (reusable && devices.num_retention_scopes > 0) {
+    state.idle_block_sets.push_back(std::move(blocks));
+  } else {
+    lock.unlock();
+    FreeBlocks(blocks);
+    lock.lock();
   }
-  GpuMemoryPool::Get().EndReservation(retain);
-  {
-    std::lock_guard<std::mutex> lock(devices.mutex);
-    DeviceState& state = devices.states[gpu_index_];
-    state.num_reserved_bytes -= num_bytes_;
-    state.num_problems -= 1;
-  }
+  state.num_reserved_bytes -= num_bytes_;
+  state.num_problems -= 1;
+  lock.unlock();
   devices.released.notify_all();
 }
 

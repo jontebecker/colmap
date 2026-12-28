@@ -1898,8 +1898,9 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
   SetBestCudaDevice(std::stoi(options_.gpu_index));
   int gpu_index = 0;
   CUDA_SAFE_CALL(cudaGetDevice(&gpu_index));
-  memory_reservation_ =
-      std::make_unique<GpuMemoryReservation>(gpu_index, ComputeNumBytes());
+  const auto [num_pool_bytes, num_texture_bytes] = ComputeNumBytes();
+  memory_reservation_ = std::make_unique<GpuMemoryReservation>(
+      gpu_index, num_pool_bytes, num_texture_bytes);
   InitRefImage();
   InitSourceImages();
   InitTransforms();
@@ -2205,7 +2206,7 @@ void PatchMatchCuda::ComputeCudaConfig() {
   elem_wise_grid_size_.z = 1;
 }
 
-size_t PatchMatchCuda::ComputeNumBytes() const {
+std::pair<size_t, size_t> PatchMatchCuda::ComputeNumBytes() const {
   const Image& ref_image = problem_.images->at(problem_.ref_image_idx);
   const size_t width = ref_image.GetWidth();
   const size_t height = ref_image.GetHeight();
@@ -2237,11 +2238,11 @@ size_t PatchMatchCuda::ComputeNumBytes() const {
         2 * GpuMat<uint8_t>::GetNumBytes(width, height, num_src_images);
   }
 
-  // Textures.
-  num_bytes += 4 * width * height;
-  num_bytes += max_src_width * max_src_height * num_src_images *
-               (options_.geom_consistency ? 1 + sizeof(float) : 1);
-  return num_bytes;
+  const size_t num_texture_bytes =
+      4 * width * height +
+      max_src_width * max_src_height * num_src_images *
+          (options_.geom_consistency ? 1 + sizeof(float) : 1);
+  return {num_bytes, num_texture_bytes};
 }
 
 void PatchMatchCuda::BindRefImageTexture(const int rotation_idx) {

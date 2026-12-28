@@ -9,6 +9,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -203,6 +204,89 @@ TEST(GpuMemoryReservation, RetainsAndReclaimsBlocksAcrossProblems) {
     }
   }
   // Leaving ScopedRetention reclaims all idle pooled blocks.
+  EXPECT_FALSE(HasUnusedMemory());
+}
+
+// Runs one problem that needs a single block on another thread and keeps that
+// thread alive, like a worker that prepares its next image.
+class WorkerWithFinishedProblem {
+ public:
+  explicit WorkerWithFinishedProblem(const size_t num_bytes) {
+    std::promise<void*> finished;
+    std::future<void*> ptr = finished.get_future();
+    thread_ = std::thread([this, num_bytes, &finished]() {
+      void* block = nullptr;
+      {
+        const GpuMemoryReservation reservation(0, num_bytes);
+        block = GpuMemoryPool::Get().Allocate(num_bytes);
+        GpuMemoryPool::Get().Free(block);
+      }
+      finished.set_value(block);
+      stop_.get_future().wait();
+    });
+    ptr_ = ptr.get();
+  }
+
+  ~WorkerWithFinishedProblem() {
+    stop_.set_value();
+    thread_.join();
+  }
+
+  void* Ptr() const { return ptr_; }
+
+ private:
+  std::promise<void> stop_;
+  std::thread thread_;
+  void* ptr_ = nullptr;
+};
+
+TEST(GpuMemoryReservation, HandsBlocksToProblemOfOtherThread) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
+  const GpuMemoryPool::ScopedRetention retention;
+  const WorkerWithFinishedProblem worker(4 << 20);
+  const GpuMemoryReservation reservation(0, 16 << 20);
+  void* ptr = GpuMemoryPool::Get().Allocate(4 << 20);
+  EXPECT_EQ(ptr, worker.Ptr());
+  GpuMemoryPool::Get().Free(ptr);
+}
+
+TEST(GpuMemoryReservation, CountsIdleBlocksOfOtherThreads) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
+  const GpuMemoryPool::ScopedRetention retention;
+  const size_t num_free_bytes = GetNumFreeBytes();
+  const WorkerWithFinishedProblem worker(num_free_bytes / 100 * 33);
+  EXPECT_LT(GetNumFreeBytes(), num_free_bytes / 100 * 80);
+  // Fits into the memory that is free right now, but not together with the idle
+  // block, which it cannot take over, into the share that problems may use.
+  const GpuMemoryReservation reservation(
+      0, num_free_bytes / 100 * 10, num_free_bytes / 100 * 50);
+  EXPECT_GT(GetNumFreeBytes(), num_free_bytes / 100 * 90);
+}
+
+TEST(GpuMemoryReservation, DropsStaleBlocksWithoutCountingTextures) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
+  const GpuMemoryPool::ScopedRetention retention;
+  const WorkerWithFinishedProblem worker(4 << 20);
+  const GpuMemoryReservation reservation(0, 6 << 20, 64 << 20);
+  GpuMemoryPool& pool = GpuMemoryPool::Get();
+  void* ptr = pool.Allocate(3 << 20);
+  EXPECT_FALSE(HasUnusedMemory());
+  pool.Free(ptr);
+}
+
+TEST(GpuMemoryPool, ReturnsIdleBlocksOfOtherThreadsIfOutOfMemory) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
+  const GpuMemoryPool::ScopedRetention retention;
+  const WorkerWithFinishedProblem worker(4 << 20);
+  EXPECT_TRUE(HasUnusedMemory());
   EXPECT_FALSE(HasUnusedMemory());
 }
 

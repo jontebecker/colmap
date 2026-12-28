@@ -15,6 +15,7 @@
 
 #include <iostream>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace colmap {
@@ -38,9 +39,9 @@ class PatchMatchCuda {
 
   void ComputeCudaConfig();
 
-  // Device memory needed at most at the same time, including the blocks that
-  // the memory pool keeps.
-  size_t ComputeNumBytes() const;
+  // Device memory needed at most at the same time: first the arrays, including
+  // the blocks that the memory pool keeps, then the textures.
+  std::pair<size_t, size_t> ComputeNumBytes() const;
 
   void BindRefImageTexture(int rotation_idx);
 
