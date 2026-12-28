@@ -1307,6 +1307,74 @@ constexpr int kCooperativeSampleBatchSize = 16;
 constexpr int kCooperativeNumCosts = 5;
 constexpr int kCooperativeMaxCachedSources = 32;
 
+template <int kWindowSize, int kWindowStep>
+__global__ void ComputeInitialCostCooperative(
+    const RefCamera ref_camera,
+    GpuMatView<float> cost_map,
+    const GpuMatView<float> depth_map,
+    const GpuMatView<float> normal_map,
+    const cudaTextureObject_t ref_image_texture,
+    const GpuMatView<float> ref_sum_image,
+    const GpuMatView<float> ref_squared_sum_image,
+    const cudaTextureObject_t src_images_texture,
+    const cudaTextureObject_t poses_texture,
+    const float sigma_spatial,
+    const float sigma_color) {
+  const int lane = threadIdx.x;
+  const int col = blockDim.x * blockIdx.x + lane;
+  const bool valid = col < cost_map.GetWidth();
+  const bool owner = threadIdx.y == 0;
+  const int num_sources = cost_map.GetDepth();
+
+  using CostComputer = PhotoConsistencyCostComputer<kWindowSize,
+                                                    kWindowStep,
+                                                    kCooperativeBlockWidth>;
+  CostComputer pcc_computer(ref_camera,
+                            ref_image_texture,
+                            src_images_texture,
+                            poses_texture,
+                            sigma_spatial,
+                            sigma_color);
+  pcc_computer.col = col;
+
+  __shared__ float
+      local_ref_image_data[CostComputer::LocalRefImageType::kDataSize];
+  pcc_computer.local_ref_image.data = local_ref_image_data;
+
+  __shared__ float shared_depth[kCooperativeBlockWidth];
+  __shared__ float shared_normal[kCooperativeBlockWidth][3];
+  __shared__ float shared_ref_sum[kCooperativeBlockWidth];
+  __shared__ float shared_ref_sq_sum[kCooperativeBlockWidth];
+
+  for (int row = 0; row < cost_map.GetHeight(); ++row) {
+    __syncthreads();
+    if (owner) {
+      pcc_computer.local_ref_image.Read(row);
+      if (valid) {
+        shared_depth[lane] = depth_map.Get(row, col);
+        normal_map.GetSlice(row, col, shared_normal[lane]);
+        shared_ref_sum[lane] = ref_sum_image.Get(row, col);
+        shared_ref_sq_sum[lane] = ref_squared_sum_image.Get(row, col);
+      }
+    }
+    __syncthreads();
+
+    if (valid) {
+      pcc_computer.row = row;
+      pcc_computer.depth = shared_depth[lane];
+      pcc_computer.normal = shared_normal[lane];
+      pcc_computer.local_ref_sum = shared_ref_sum[lane];
+      pcc_computer.local_ref_squared_sum = shared_ref_sq_sum[lane];
+
+      for (int image_idx = threadIdx.y; image_idx < num_sources;
+           image_idx += blockDim.y) {
+        pcc_computer.src_image_idx = image_idx;
+        cost_map.Set(row, col, image_idx, pcc_computer.Compute());
+      }
+    }
+  }
+}
+
 struct CooperativeHypothesis {
   float depth;
   float normal[3];
@@ -1936,19 +2004,43 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   CudaTimer init_timer;
 
   ComputeCudaConfig();
-  ComputeInitialCost<kWindowSize, kWindowStep>
-      <<<sweep_grid_size_, sweep_block_size_>>>(
-          RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
-          cost_map_->View(),
-          depth_map_->View(),
-          normal_map_->View(),
-          ref_image_texture_[rotation_in_half_pi_]->GetObj(),
-          ref_image_[rotation_in_half_pi_]->sum_image->View(),
-          ref_image_[rotation_in_half_pi_]->squared_sum_image->View(),
-          src_images_texture_->GetObj(),
-          poses_texture_[0]->GetObj(),
-          options_.sigma_spatial,
-          options_.sigma_color);
+
+#ifdef COLMAP_HIP_ENABLED
+  constexpr bool kCooperative = false;
+#else
+  constexpr bool kCooperative = kWindowSize == 11 && kWindowStep <= 2;
+#endif
+
+  if constexpr (kCooperative) {
+    const dim3 block(kCooperativeBlockWidth, kCooperativeSampleBatchSize);
+    const dim3 grid((cost_map_->GetWidth() - 1) / block.x + 1);
+    ComputeInitialCostCooperative<kWindowSize, kWindowStep><<<grid, block>>>(
+        RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
+        cost_map_->View(),
+        depth_map_->View(),
+        normal_map_->View(),
+        ref_image_texture_[rotation_in_half_pi_]->GetObj(),
+        ref_image_[rotation_in_half_pi_]->sum_image->View(),
+        ref_image_[rotation_in_half_pi_]->squared_sum_image->View(),
+        src_images_texture_->GetObj(),
+        poses_texture_[0]->GetObj(),
+        options_.sigma_spatial,
+        options_.sigma_color);
+  } else {
+    ComputeInitialCost<kWindowSize, kWindowStep>
+        <<<sweep_grid_size_, sweep_block_size_>>>(
+            RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
+            cost_map_->View(),
+            depth_map_->View(),
+            normal_map_->View(),
+            ref_image_texture_[rotation_in_half_pi_]->GetObj(),
+            ref_image_[rotation_in_half_pi_]->sum_image->View(),
+            ref_image_[rotation_in_half_pi_]->squared_sum_image->View(),
+            src_images_texture_->GetObj(),
+            poses_texture_[0]->GetObj(),
+            options_.sigma_spatial,
+            options_.sigma_color);
+  }
   CUDA_SYNC_AND_CHECK();
 
   init_timer.Print("Initialization");
@@ -1974,12 +2066,6 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   sweep_options.filter_min_num_consistent = options_.filter_min_num_consistent;
   sweep_options.filter_geom_consistency_max_cost =
       options_.filter_geom_consistency_max_cost;
-
-#ifdef COLMAP_HIP_ENABLED
-  constexpr bool kCooperative = false;
-#else
-  constexpr bool kCooperative = kWindowSize == 11 && kWindowStep <= 2;
-#endif
 
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
     CudaTimer iter_timer;
@@ -2219,33 +2305,10 @@ void PatchMatchCuda::InitSourceImages() {
     }
   }
 
-  // Upload source images to device.
+  // Upload source images to device layer by layer, avoiding a large contiguous
+  // host buffer allocation and CPU copy when all source images share the same
+  // dimensions.
   {
-    // Copy source images to contiguous memory block.
-    const uint8_t kDefaultValue = 0;
-    std::vector<uint8_t> src_images_host_data(
-        static_cast<size_t>(max_width * max_height *
-                            problem_.src_image_idxs.size()),
-        kDefaultValue);
-    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-      const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
-      const Bitmap& bitmap = image.GetBitmap();
-      // The texture reads each layer with a row stride of max_width, while
-      // the bitmap rows are packed with the image's own width. Images
-      // narrower than max_width must therefore be copied row by row - a
-      // single contiguous copy would displace row r by r * (max_width -
-      // width) pixels. Example for a 2x2 image in a 3-wide layer:
-      //   bitmap [a b; c d] -> contiguous copy [a b c; d 0 0] (wrong)
-      //                        row-wise copy   [a b 0; c d 0] (correct)
-      const uint8_t* src = bitmap.RowMajorData().data();
-      uint8_t* dest = src_images_host_data.data() + max_width * max_height * i;
-      for (size_t r = 0; r < image.GetHeight(); ++r) {
-        memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
-        dest += max_width;
-      }
-    }
-
-    // Create source images texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
     texture_desc.addressMode[0] = cudaAddressModeBorder;
@@ -2269,35 +2332,30 @@ void PatchMatchCuda::InitSourceImages() {
 #endif
     texture_desc.readMode = cudaReadModeNormalizedFloat;
     texture_desc.normalizedCoords = false;
-    src_images_texture_ = CudaArrayLayeredTexture<uint8_t>::FromHostArray(
-        texture_desc,
-        max_width,
-        max_height,
-        problem_.src_image_idxs.size(),
-        src_images_host_data.data());
+    src_images_texture_ = std::make_unique<CudaArrayLayeredTexture<uint8_t>>(
+        texture_desc, max_width, max_height, problem_.src_image_idxs.size());
+
+    std::vector<uint8_t> layer_buf;
+    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
+      const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
+      const uint8_t* src = image.GetBitmap().RowMajorData().data();
+      if (image.GetWidth() == max_width && image.GetHeight() == max_height) {
+        src_images_texture_->CopyLayerFromHost(i, max_width, max_height, src);
+      } else {
+        layer_buf.assign(max_width * max_height, 0);
+        uint8_t* dest = layer_buf.data();
+        for (size_t r = 0; r < image.GetHeight(); ++r) {
+          memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
+          dest += max_width;
+        }
+        src_images_texture_->CopyLayerFromHost(
+            i, max_width, max_height, layer_buf.data());
+      }
+    }
   }
 
   // Upload source depth maps to device.
   if (options_.geom_consistency) {
-    const float kDefaultValue = 0.0f;
-    std::vector<float> src_depth_maps_host_data(
-        static_cast<size_t>(max_width * max_height *
-                            problem_.src_image_idxs.size()),
-        kDefaultValue);
-    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-      const DepthMap& depth_map =
-          problem_.depth_maps->at(problem_.src_image_idxs[i]);
-      float* dest =
-          src_depth_maps_host_data.data() + max_width * max_height * i;
-      for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
-        memcpy(dest,
-               depth_map.GetPtr() + r * depth_map.GetWidth(),
-               depth_map.GetWidth() * sizeof(float));
-        dest += max_width;
-      }
-    }
-
-    // Create source depth maps texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
     texture_desc.addressMode[0] = cudaAddressModeBorder;
@@ -2306,12 +2364,30 @@ void PatchMatchCuda::InitSourceImages() {
     texture_desc.filterMode = cudaFilterModePoint;
     texture_desc.readMode = cudaReadModeElementType;
     texture_desc.normalizedCoords = false;
-    src_depth_maps_texture_ = CudaArrayLayeredTexture<float>::FromHostArray(
-        texture_desc,
-        max_width,
-        max_height,
-        problem_.src_image_idxs.size(),
-        src_depth_maps_host_data.data());
+    src_depth_maps_texture_ = std::make_unique<CudaArrayLayeredTexture<float>>(
+        texture_desc, max_width, max_height, problem_.src_image_idxs.size());
+
+    std::vector<float> layer_buf;
+    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
+      const DepthMap& depth_map =
+          problem_.depth_maps->at(problem_.src_image_idxs[i]);
+      if (depth_map.GetWidth() == max_width &&
+          depth_map.GetHeight() == max_height) {
+        src_depth_maps_texture_->CopyLayerFromHost(
+            i, max_width, max_height, depth_map.GetPtr());
+      } else {
+        layer_buf.assign(max_width * max_height, 0.0f);
+        float* dest = layer_buf.data();
+        for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
+          memcpy(dest,
+                 depth_map.GetPtr() + r * depth_map.GetWidth(),
+                 depth_map.GetWidth() * sizeof(float));
+          dest += max_width;
+        }
+        src_depth_maps_texture_->CopyLayerFromHost(
+            i, max_width, max_height, layer_buf.data());
+      }
+    }
   }
 }
 

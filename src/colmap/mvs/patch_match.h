@@ -122,7 +122,6 @@ class PatchMatchController : public BaseController {
 
   std::unique_ptr<ThreadPool> thread_pool_;
   std::unique_ptr<ThreadPool> io_thread_pool_;
-  std::mutex workspace_mutex_;
   std::unique_ptr<Workspace> workspace_;
   std::vector<PatchMatch::Problem> problems_;
   std::vector<int> gpu_indices_;

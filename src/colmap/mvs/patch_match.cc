@@ -14,6 +14,7 @@
 #include "colmap/util/threading.h"
 
 #include <numeric>
+#include <optional>
 #include <set>
 
 #define PrintOption(option) LOG(INFO) << #option ": " << option << std::endl
@@ -434,10 +435,6 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
         std::min(static_cast<int>(used_image_idxs.size()) - 1,
                  patch_match_options.filter_min_num_consistent);
 
-    // Only access workspace from one thread at a time and only spawn resample
-    // threads from one master thread at a time.
-    std::unique_lock<std::mutex> lock(workspace_mutex_);
-
     LOG(INFO) << "Reading inputs...";
 
     // Filter by file existence first (fast, no heavy I/O).
@@ -498,18 +495,28 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
   problem.Print();
   patch_match_options.Print();
 
-  PatchMatch patch_match(patch_match_options, problem);
-  patch_match.Run();
+  DepthMap depth_map;
+  NormalMap normal_map;
+  std::optional<ConsistencyGraph> consistency_graph;
+  {
+    PatchMatch patch_match(patch_match_options, problem);
+    patch_match.Run();
+    depth_map = patch_match.GetDepthMap();
+    normal_map = patch_match.GetNormalMap();
+    if (options.write_consistency_graph) {
+      consistency_graph = patch_match.GetConsistencyGraph();
+    }
+  }
 
   LOG(INFO) << std::endl
             << StringPrintf("Writing %s output for %s",
                             output_type.c_str(),
                             image_name.c_str());
 
-  patch_match.GetDepthMap().Write(depth_map_path);
-  patch_match.GetNormalMap().Write(normal_map_path);
-  if (options.write_consistency_graph) {
-    patch_match.GetConsistencyGraph().Write(consistency_graph_path);
+  depth_map.Write(depth_map_path);
+  normal_map.Write(normal_map_path);
+  if (consistency_graph.has_value()) {
+    consistency_graph->Write(consistency_graph_path);
   }
 }
 

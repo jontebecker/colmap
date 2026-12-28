@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <type_traits>
 #include <vector>
 
 namespace colmap {
@@ -99,6 +100,15 @@ T ReadBinaryLittleEndian(std::istream* stream) {
 
 template <typename T>
 void ReadBinaryLittleEndian(std::istream* stream, std::vector<T>* data) {
+  if constexpr (!std::is_same_v<T, bool> && std::is_trivially_copyable_v<T>) {
+    if (IsLittleEndian()) {
+      if (!data->empty()) {
+        stream->read(reinterpret_cast<char*>(data->data()),
+                     data->size() * sizeof(T));
+      }
+      return;
+    }
+  }
   for (size_t i = 0; i < data->size(); ++i) {
     (*data)[i] = ReadBinaryLittleEndian<T>(stream);
   }
@@ -112,6 +122,15 @@ void WriteBinaryLittleEndian(std::ostream* stream, const T& data) {
 
 template <typename T>
 void WriteBinaryLittleEndian(std::ostream* stream, const span<const T>& data) {
+  if constexpr (!std::is_same_v<T, bool> && std::is_trivially_copyable_v<T>) {
+    if (IsLittleEndian()) {
+      if (!data.empty()) {
+        stream->write(reinterpret_cast<const char*>(data.begin()),
+                      data.size() * sizeof(T));
+      }
+      return;
+    }
+  }
   for (const auto& elem : data) {
     WriteBinaryLittleEndian<T>(stream, elem);
   }

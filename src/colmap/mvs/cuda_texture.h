@@ -30,6 +30,11 @@ class CudaArrayLayeredTexture {
   size_t GetHeight() const;
   size_t GetDepth() const;
 
+  void CopyLayerFromHost(size_t layer,
+                         size_t width,
+                         size_t height,
+                         const T* data);
+
   CudaArrayLayeredTexture(const cudaTextureDesc& texture_desc,
                           const size_t width,
                           const size_t height,
@@ -96,6 +101,26 @@ CudaArrayLayeredTexture<T>::FromHostArray(const cudaTextureDesc& texture_desc,
   CUDA_SAFE_CALL(cudaMemcpy3D(&params));
 
   return array;
+}
+
+template <typename T>
+void CudaArrayLayeredTexture<T>::CopyLayerFromHost(const size_t layer,
+                                                   const size_t width,
+                                                   const size_t height,
+                                                   const T* data) {
+  THROW_CHECK_LT(layer, depth_);
+  THROW_CHECK_LE(width, width_);
+  THROW_CHECK_LE(height, height_);
+
+  cudaMemcpy3DParms params;
+  memset(&params, 0, sizeof(params));
+  params.dstArray = array_;
+  params.dstPos = make_cudaPos(0, 0, layer);
+  params.extent = make_cudaExtent(width, height, 1);
+  params.kind = cudaMemcpyHostToDevice;
+  params.srcPtr = make_cudaPitchedPtr(
+      const_cast<T*>(data), width * sizeof(T), width, height);
+  CUDA_SAFE_CALL(cudaMemcpy3D(&params));
 }
 
 template <typename T>
