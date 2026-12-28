@@ -181,6 +181,31 @@ TEST(GpuMemoryReservation, KeepsMemoryOnlyIfItFits) {
   }
 }
 
+TEST(GpuMemoryReservation, RetainsAndReclaimsBlocksAcrossProblems) {
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP();
+  }
+  GpuMemoryPool& pool = GpuMemoryPool::Get();
+  void* first_ptr = nullptr;
+  {
+    const GpuMemoryPool::ScopedRetention retention;
+    {
+      const GpuMemoryReservation res(0, 16 << 20);
+      first_ptr = pool.Allocate(4 << 20);
+      pool.Free(first_ptr);
+    }
+    // Block stays pooled between consecutive problems on the same thread.
+    {
+      const GpuMemoryReservation res(0, 16 << 20);
+      void* second_ptr = pool.Allocate(4 << 20);
+      EXPECT_EQ(second_ptr, first_ptr);
+      pool.Free(second_ptr);
+    }
+  }
+  // Leaving ScopedRetention reclaims all idle pooled blocks.
+  EXPECT_FALSE(HasUnusedMemory());
+}
+
 }  // namespace
 }  // namespace mvs
 }  // namespace colmap

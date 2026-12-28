@@ -5,6 +5,7 @@
 #include "colmap/util/cudacc.h"
 
 #include <cstddef>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -22,8 +23,22 @@ namespace mvs {
 // By default, nothing is kept and the pool allocates and frees immediately.
 class GpuMemoryPool {
  public:
+  // While at least one ScopedRetention is alive (e.g. during
+  // PatchMatchController::Run), worker threads keep their unused blocks across
+  // consecutive problems on the same device unless another worker needs the
+  // memory. All retained idle blocks are freed when the last scope exits.
+  class ScopedRetention {
+   public:
+    ScopedRetention();
+    ~ScopedRetention();
+
+    ScopedRetention(const ScopedRetention&) = delete;
+    ScopedRetention& operator=(const ScopedRetention&) = delete;
+  };
+
   static GpuMemoryPool& Get();
 
+  GpuMemoryPool();
   ~GpuMemoryPool();
 
   void* Allocate(size_t num_bytes);
@@ -39,7 +54,7 @@ class GpuMemoryPool {
   template <typename AllocFunc>
   cudaError_t TryAllocate(const AllocFunc& alloc) {
     cudaError_t error = alloc();
-    if (error == cudaErrorMemoryAllocation && !unused_.empty()) {
+    if (error == cudaErrorMemoryAllocation && HasUnusedBlocks()) {
       // Clear the thread-local sticky error before retrying so a later
       // CUDA_CHECK() does not report the recovered allocation failure.
       (void)cudaGetLastError();
@@ -50,6 +65,9 @@ class GpuMemoryPool {
   }
 
  private:
+  friend class GpuMemoryReservation;
+  friend class ScopedRetention;
+
   struct Block {
     void* ptr;
     size_t num_bytes;
@@ -61,7 +79,18 @@ class GpuMemoryPool {
     int gpu_index;
   };
 
+  bool HasUnusedBlocks() const;
+  size_t GetUnusedBytesForDevice(int gpu_index) const;
+  void TakeIdleUnusedBlocks(int gpu_index, std::vector<Block>* out);
+  void BeginReservation(bool keep, size_t budget_bytes);
+  void EndReservation(bool retain);
+
+  mutable std::mutex mutex_;
   bool keep_ = false;
+  bool in_reservation_ = false;
+  size_t used_bytes_ = 0;
+  size_t unused_bytes_ = 0;
+  size_t budget_bytes_ = 0;
   std::vector<Block> unused_;
   std::unordered_map<void*, UsedBlock> used_;
 };

@@ -4,6 +4,7 @@
 
 #include "colmap/math/math.h"
 #include "colmap/mvs/consistency_graph.h"
+#include "colmap/mvs/gpu_memory.h"
 #include "colmap/mvs/patch_match_cuda.h"
 #include "colmap/mvs/workspace.h"
 #include "colmap/util/cuda.h"
@@ -150,6 +151,7 @@ void PatchMatchController::Run() {
   thread_pool_ = std::make_unique<ThreadPool>(gpu_indices_.size());
   io_thread_pool_ = std::make_unique<ThreadPool>(
       GetEffectiveNumThreads(options_.num_threads));
+  GpuMemoryPool::ScopedRetention retention;
 
   // If geometric consistency is enabled, then photometric output must be
   // computed first for all images without filtering.
