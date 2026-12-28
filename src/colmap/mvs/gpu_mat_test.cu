@@ -246,5 +246,48 @@ TEST(GpuMat, MultiSliceNonPowerOfTwoElementSize) {
   }
 }
 
+struct Element48 {
+  uint32_t words[12];
+  bool operator==(const Element48& other) const {
+    for (int i = 0; i < 12; ++i) {
+      if (words[i] != other.words[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+TEST(GpuMat, RotateTiledOddDimensionsAnd48ByteElement) {
+  // Odd dimensions across 32x32 and 16x16 tile boundaries and multiple slices.
+  TestRotateImage<uint8_t>(37, 29, 5);
+  TestRotateImage<float>(101, 67, 7);
+
+  constexpr size_t kWidth = 37;
+  constexpr size_t kHeight = 29;
+  constexpr size_t kDepth = 3;
+  std::vector<Element48> host_in(kWidth * kHeight * kDepth);
+  for (size_t i = 0; i < host_in.size(); ++i) {
+    for (int w = 0; w < 12; ++w) {
+      host_in[i].words[w] = static_cast<uint32_t>(i * 31 + w);
+    }
+  }
+  GpuMat<Element48> src(kWidth, kHeight, kDepth);
+  src.CopyToDevice(host_in.data(), kWidth * sizeof(Element48));
+  GpuMat<Element48> rotated(kHeight, kWidth, kDepth);
+  src.Rotate(&rotated);
+  std::vector<Element48> host_r(host_in.size());
+  rotated.CopyToHost(host_r.data(), kHeight * sizeof(Element48));
+  for (size_t d = 0; d < kDepth; ++d) {
+    for (size_t r = 0; r < kHeight; ++r) {
+      for (size_t c = 0; c < kWidth; ++c) {
+        EXPECT_TRUE(
+            host_in[d * kWidth * kHeight + r * kWidth + c] ==
+            host_r[d * kWidth * kHeight + (kWidth - 1 - c) * kHeight + r]);
+      }
+    }
+  }
+}
+
 }  // namespace mvs
 }  // namespace colmap

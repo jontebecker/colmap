@@ -130,6 +130,7 @@ class GpuMat {
 
   // Rotate array in counter-clockwise direction.
   void Rotate(GpuMat<T>* output);
+  void RotateAsync(GpuMat<T>* output);
 
   void Read(const std::filesystem::path& path);
   void Write(const std::filesystem::path& path);
@@ -455,16 +456,19 @@ void GpuMat<T>::FlipHorizontal(GpuMat<T>* output) {
 }
 
 template <typename T>
+void GpuMat<T>::RotateAsync(GpuMat<T>* output) {
+  CudaRotate(array_ptr_,
+             output->GetPtr(),
+             width_,
+             height_,
+             pitch_,
+             output->pitch_,
+             depth_);
+}
+
+template <typename T>
 void GpuMat<T>::Rotate(GpuMat<T>* output) {
-  for (size_t slice = 0; slice < depth_; ++slice) {
-    CudaRotate((T*)((char*)array_ptr_ + slice * pitch_ * GetHeight()),
-               (T*)((char*)output->GetPtr() +
-                    slice * output->pitch_ * output->GetHeight()),
-               width_,
-               height_,
-               pitch_,
-               output->pitch_);
-  }
+  RotateAsync(output);
   CUDA_SYNC_AND_CHECK();
 }
 

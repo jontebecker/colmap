@@ -22,9 +22,11 @@ __global__ void InitRandomStateKernel(GpuMatView<curandState> output) {
 
 }  // namespace
 
-GpuMatPRNG::GpuMatPRNG(const int width, const int height)
+GpuMatPRNG::GpuMatPRNG(const int width, const int height, const bool init)
     : GpuMat(width, height) {
-  InitRandomStateKernel<<<gridSize_, blockSize_>>>(View());
+  if (init) {
+    InitRandomStateKernel<<<gridSize_, blockSize_>>>(View());
+  }
 }
 
 }  // namespace mvs

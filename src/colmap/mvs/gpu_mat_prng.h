@@ -9,7 +9,7 @@ namespace mvs {
 
 class GpuMatPRNG : public GpuMat<curandState> {
  public:
-  GpuMatPRNG(const int width, const int height);
+  GpuMatPRNG(const int width, const int height, bool init = true);
 
  private:
   void InitRandomState();

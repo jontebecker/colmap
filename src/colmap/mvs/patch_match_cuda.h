@@ -42,7 +42,7 @@ class PatchMatchCuda {
   // the memory pool keeps.
   size_t ComputeNumBytes() const;
 
-  void BindRefImageTexture();
+  void BindRefImageTexture(int rotation_idx);
 
   void InitRefImage();
   void InitSourceImages();
@@ -100,8 +100,8 @@ class PatchMatchCuda {
   float ref_K_host_[4][4];
   float ref_inv_K_host_[4][4];
 
-  // Data for reference image.
-  std::unique_ptr<GpuMatRefImage> ref_image_;
+  // Data for reference image (pre-rotated for all 4 sweep orientations).
+  std::unique_ptr<GpuMatRefImage> ref_image_[4];
   std::unique_ptr<GpuMat<float>> depth_map_;
   std::unique_ptr<GpuMat<float>> normal_map_;
   std::unique_ptr<GpuMat<float>> sel_prob_map_;
